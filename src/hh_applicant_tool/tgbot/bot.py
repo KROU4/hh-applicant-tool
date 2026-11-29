@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import os
 import random
 import re
 import sqlite3
@@ -21,6 +22,7 @@ import requests
 from ..constants import CONFIG_FILENAME, DATABASE_FILENAME, LOG_FILENAME
 from ..utils.config import Config
 from ..utils import hhcaptcha
+from ..utils.filelock import FileLock
 from ..utils.string import rand_text, render_template
 from .runner import Task, TaskRunner
 from .state import BotState
@@ -480,6 +482,21 @@ class HHBot:
     def tool_config(self) -> Config:
         # Читаем заново: config.json параллельно обновляют операции
         return Config(self.config_path / CONFIG_FILENAME)
+
+    def _replace_cookies_file(self, content: bytes) -> None:
+        """Подменяет cookies.txt целиком, не показывая операциям полфайла.
+
+        Прямая запись усекала файл на глазах у работающих операций: та, что
+        в этот момент сохраняла свои куки, читала обрывок и теряла сессию.
+        """
+        path = self.config_path / "cookies.txt"
+        tmp_path = path.with_name(path.name + ".upload.tmp")
+        with FileLock(f"{path}.lock"):
+            try:
+                tmp_path.write_bytes(content)
+                os.replace(tmp_path, path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
     def notify(self, text: str, *, silent: bool = False, markup=None) -> None:
         owner = self.state.owner_id
@@ -1404,7 +1421,7 @@ class HHBot:
                 + ". Проверьте вход: 👤 Аккаунт → whoami",
             )
         elif name.startswith("cookies") and name.endswith(".txt"):
-            (self.config_path / "cookies.txt").write_bytes(content)
+            self._replace_cookies_file(content)
             self.api.send_message(chat_id, "✅ cookies.txt загружен")
         elif name.endswith(".txt"):
             reply = self.apply_input("letter", content.decode("utf-8", "replace"))

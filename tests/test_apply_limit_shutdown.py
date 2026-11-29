@@ -887,3 +887,160 @@ def test_local_any_format_keeps_office_vacancies_in_priority_area():
     local, remote = calls
     assert local["area"] == ["16"] and "work_format" not in local
     assert "area" not in remote and remote["work_format"] == ["REMOTE"]
+
+
+class _FakeAnswerAI:
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.prompts: list[str] = []
+
+    def complete(self, prompt: str) -> str:
+        self.prompts.append(prompt)
+        return self.answers.pop(0)
+
+
+def _questionnaire_op(answers):
+    op = _make_operation(max_responses=0)
+    ai = _FakeAnswerAI(answers)
+    op.cover_letter_ai = object()
+    op.tool.get_cover_letter_ai = MagicMock(return_value=ai)
+    op._candidate_answers = lambda: "Формат работы: только удалёнка."
+    op._analyze_resume_heavy = lambda resume: "Должность: AI Engineer"
+    return op, ai
+
+
+QUESTIONNAIRE_TASKS = [
+    {
+        "id": 1,
+        "description": "<p>Готовы к офису?</p>",
+        "candidateSolutions": [
+            {"id": "11", "text": "Да"},
+            {"id": "12", "text": "Нет"},
+        ],
+    },
+    {"id": 2, "description": "Какой опыт с LLM?", "candidateSolutions": []},
+]
+
+
+def test_questionnaire_answers_use_resume_and_candidate_decisions():
+    from hh_applicant_tool.utils import vacancy_test
+
+    op, ai = _questionnaire_op(["12", "Добрый день! Три года строю RAG-системы."])
+    vacancy = {
+        "id": "7",
+        "name": "LLM Engineer",
+        "employer": {"name": "Acme"},
+        "area": {"name": "Минск"},
+    }
+
+    fields = op._test_answer_fields(
+        "7", QUESTIONNAIRE_TASKS, vacancy, {"id": "r1"}, "Иван Петров"
+    )
+
+    assert fields == {"task_1": "12", "task_2_text": "Три года строю RAG-системы."}
+    op.tool.get_cover_letter_ai.assert_called_once_with(
+        vacancy_test.TEST_ANSWER_SYSTEM_PROMPT
+    )
+    for prompt in ai.prompts:
+        assert "только удалёнка" in prompt
+        assert "Должность: AI Engineer" in prompt
+        assert "LLM Engineer" in prompt and "Иван Петров" in prompt
+
+
+def test_questionnaire_answers_are_not_asked_twice_for_same_vacancy():
+    op, ai = _questionnaire_op(["12", "Опыт три года.", "11", "Другой ответ."])
+
+    first = op._test_answer_fields("7", QUESTIONNAIRE_TASKS, {}, {"id": "r1"}, "")
+    again = op._test_answer_fields("7", QUESTIONNAIRE_TASKS, {}, {"id": "r1"}, "")
+    assert again == first and len(ai.prompts) == 2
+
+    # Другая вакансия — ответы новые
+    other = op._test_answer_fields("8", QUESTIONNAIRE_TASKS, {}, {"id": "r1"}, "")
+    assert other == {"task_1": "11", "task_2_text": "Другой ответ."}
+    assert len(ai.prompts) == 4
+
+
+def test_questionnaire_without_ai_keeps_simple_answers():
+    op = _make_operation(max_responses=0)
+    op.cover_letter_ai = None
+
+    fields = op._test_answer_fields("7", QUESTIONNAIRE_TASKS, {}, {"id": "r1"}, "")
+
+    assert fields == {"task_1": "11", "task_2_text": "Да"}
+    assert not op.tool.get_cover_letter_ai.called
+
+
+def test_questionnaire_fields_go_into_response_form(monkeypatch):
+    from hh_applicant_tool.operations import apply_vacancies
+
+    monkeypatch.setattr(apply_vacancies.time, "sleep", lambda s: None)
+    op, _ai = _questionnaire_op(["12", "Опыт три года."])
+    op._get_vacancy_tests = lambda url: {
+        "7": {
+            "uidPk": "u",
+            "guid": "g",
+            "startTime": "1",
+            "required": "true",
+            "tasks": QUESTIONNAIRE_TASKS,
+        }
+    }
+    op.tool.session.post.return_value = SimpleNamespace(
+        request=SimpleNamespace(method="POST"),
+        url="https://hh.ru/applicant/vacancy_response/popup",
+        status_code=200,
+        json=lambda: {"success": "true"},
+    )
+
+    op._solve_vacancy_test(
+        "7", "r1", "letter", vacancy={"id": "7"}, resume={"id": "r1"}
+    )
+
+    data = op.tool.session.post.call_args.kwargs["data"]
+    assert data["task_1"] == "12" and data["task_2_text"] == "Опыт три года."
+    assert data["letter"] == "letter"
+
+
+def test_questionnaire_description_comes_only_from_cache():
+    """Запрос вакансии внутри блока анкеты мог бы упереться в капчу."""
+    op, ai = _questionnaire_op(["12", "Опыт три года."])
+    op._full_vacancy = MagicMock(side_effect=AssertionError("сетевой запрос"))
+    op.__dict__["_vacancy_cache"] = {
+        "7": {"description": "<p>Строим агентов на LangGraph</p>"}
+    }
+
+    op._test_answer_fields("7", QUESTIONNAIRE_TASKS, {"id": "7"}, {"id": "r1"}, "")
+
+    assert "Строим агентов на LangGraph" in ai.prompts[0]
+
+
+def test_ai_daily_limit_in_questionnaire_stops_run_without_sending():
+    from hh_applicant_tool.ai.openrouter import OpenRouterDailyLimit
+
+    op = _make_operation(max_responses=0)
+    vacancies = [{**_make_vacancy(7), "has_test": True}, _make_vacancy(8)]
+    op._solve_vacancy_test = MagicMock(side_effect=OpenRouterDailyLimit("лимит"))
+    op._get_vacancies = lambda resume_id=None: iter(vacancies)
+    resume = {"id": "r1", "title": "Dev", "alternate_url": "u"}
+    user = {"first_name": "A", "last_name": "B", "email": "a@b.c", "phone": ""}
+
+    op._apply_resume(resume=resume, user=user, seen_employers=set())
+
+    assert op.ai_limit_reached is True
+    # Вторая вакансия не тронута: без AI прогон остановлен
+    assert not op.tool.api_client.post.called
+    assert not op.tool.storage.skipped_vacancies.save.called
+
+
+def test_questionnaire_gets_vacancy_resume_and_candidate_name():
+    op = _make_operation(max_responses=0)
+    vacancy = {**_make_vacancy(7), "has_test": True}
+    op._solve_vacancy_test = MagicMock(return_value={"success": "true"})
+    op._get_vacancies = lambda resume_id=None: iter([vacancy])
+    resume = {"id": "r1", "title": "Dev", "alternate_url": "u"}
+    user = {"first_name": "Иван", "last_name": "Петров", "email": "", "phone": ""}
+
+    op._apply_resume(resume=resume, user=user, seen_employers=set())
+
+    kwargs = op._solve_vacancy_test.call_args.kwargs
+    assert kwargs["vacancy"] is vacancy and kwargs["resume"] is resume
+    assert kwargs["candidate_name"] == "Иван Петров"

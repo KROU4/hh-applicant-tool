@@ -961,3 +961,22 @@ def test_tasks_do_not_start_during_web_login(bot):
     assert "Идёт вход" in bot.start_task("apply")
     bot.handle_update(callback("weblogin:cancel"))
     assert not bot.web_login_active()
+
+
+def test_upload_cookies_replaces_file_atomically(bot):
+    cookies = bot.config_path / "cookies.txt"
+    cookies.write_text("старое содержимое", encoding="utf-8")
+    bot.api.files["c1"] = b"# Netscape HTTP Cookie File\n"
+    bot.handle_update(
+        {
+            "update_id": 4,
+            "message": {
+                "from": {"id": OWNER},
+                "chat": {"id": OWNER},
+                "document": {"file_id": "c1", "file_name": "cookies.txt"},
+            },
+        }
+    )
+    assert cookies.read_bytes() == b"# Netscape HTTP Cookie File\n"
+    assert not (bot.config_path / "cookies.txt.upload.tmp").exists()
+    assert "cookies.txt загружен" in bot.api.sent[-1][1]

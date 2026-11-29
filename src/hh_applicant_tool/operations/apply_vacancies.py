@@ -24,7 +24,7 @@ from ..api.datatypes import PaginatedItems, SearchVacancy
 from ..api.errors import ApiError, CaptchaRequired, LimitExceeded
 from ..main import BaseNamespace, BaseOperation
 from ..storage.repositories.errors import RepositoryError
-from ..utils import hhcaptcha
+from ..utils import hhcaptcha, vacancy_test
 from ..utils.datatypes import VacancyTestsData
 from ..utils.find import find_key
 from ..utils.json import JSONDecoder
@@ -311,6 +311,11 @@ class Operation(BaseOperation):
     captcha_paused: bool = False
     # Дневной лимит моделей AI исчерпан — прогон остановлен до следующего
     ai_limit_reached: bool = False
+    # AI-клиент для ответов на анкету работодателя (создаётся при первой анкете)
+    _test_answer_ai: Any = None
+    # Ответы на анкету последней вакансии (id, поля формы): повторная отправка
+    # с укороченным письмом не должна спрашивать AI заново
+    _test_fields: tuple[str, dict[str, str]] | None = None
     # Контакт в конце AI-письма (например, ссылка на Telegram)
     letter_contact: str = ""
     # Регулярка ключевых слов: без совпадения вакансия пропускается
@@ -1538,12 +1543,21 @@ suitable = true, если:
                         vacancy["alternate_url"],
                     )
 
+                    candidate_name = " ".join(
+                        filter(
+                            None,
+                            (placeholders["first_name"], placeholders["last_name"]),
+                        )
+                    )
                     try:
                         if not self.dry_run:
                             result = self._solve_vacancy_test(
                                 vacancy_id=vacancy["id"],
                                 resume_hash=resume["id"],
                                 letter=letter,
+                                vacancy=vacancy,
+                                resume=resume,
+                                candidate_name=candidate_name,
                             )
                             if (
                                 isinstance(result, dict)
@@ -1555,6 +1569,9 @@ suitable = true, если:
                                     vacancy_id=vacancy["id"],
                                     resume_hash=resume["id"],
                                     letter=letter,
+                                    vacancy=vacancy,
+                                    resume=resume,
+                                    candidate_name=candidate_name,
                                 )
                             test_handled = True
                             if result.get("success") == "true":
@@ -1600,6 +1617,11 @@ suitable = true, если:
                                         )
                         else:
                             test_handled = True
+                    except OpenRouterDailyLimit:
+                        # Без AI анкету не заполнить по делу: вакансия
+                        # останется на следующий прогон
+                        self._stop_on_ai_limit()
+                        break
                     except ValueError as ex:
                         if str(ex) == "tests not found.":
                             logger.warning(
@@ -1806,11 +1828,75 @@ suitable = true, если:
         res = self.tool.get_redirect_config(response_url)  
         return find_key(res, "vacancyTests")
 
+    def _test_answer_fields(
+        self,
+        vacancy_id: str | int,
+        tasks: list[dict[str, Any]],
+        vacancy: dict[str, Any] | None,
+        resume: dict[str, Any] | None,
+        candidate_name: str,
+    ) -> dict[str, str]:
+        """Поля формы с ответами на анкету работодателя.
+
+        AI видит вакансию, резюме и решения кандидата: без них он отвечал
+        заглушками («X ₽») и выдумывал личные факты.
+        """
+        cached = self._test_fields
+        if cached and cached[0] == str(vacancy_id):
+            return dict(cached[1])
+
+        ask = None
+        context = ""
+        if getattr(self, "cover_letter_ai", None):
+            if self._test_answer_ai is None:
+                self._test_answer_ai = self.tool.get_cover_letter_ai(
+                    vacancy_test.TEST_ANSWER_SYSTEM_PROMPT
+                )
+            ask = self._test_answer_ai.complete
+            vacancy = vacancy or {}
+            # Только из кэша: сетевой запрос здесь мог бы упереться в капчу,
+            # а блок анкеты её не обрабатывает
+            full_vacancy = self.__dict__.get("_vacancy_cache", {}).get(
+                str(vacancy_id)
+            ) or {}
+            context = vacancy_test.build_context(
+                candidate_name=candidate_name,
+                vacancy_name=vacancy.get("name") or "",
+                employer_name=(vacancy.get("employer") or {}).get("name") or "",
+                area_name=(vacancy.get("area") or {}).get("name") or "",
+                vacancy_description=strip_tags(
+                    full_vacancy.get("description") or ""
+                ),
+                resume_text=strip_tags(self._analyze_resume_heavy(resume))
+                if resume
+                else "",
+                candidate_answers=self._candidate_answers(),
+            )
+
+        fields = vacancy_test.answer_tasks(
+            tasks,
+            ask,
+            context,
+            link_refusal=lambda: rand_text(
+                "{{Простите|Извините}, но я не перехожу по {внешним|сторонним} ссылкам, так как {опасаюсь взлома|не хочу {быть взломанным|подхватить вирус|чтобы у меня {со|с банковского} счета украли деньги}}.|У меня нет времени на заполнение анкет и гуглодоков}"
+            ),
+            on_answer=lambda question, answer: logger.info(
+                "Анкета: %s → %s", shorten(question, 160), shorten(answer, 400)
+            ),
+            reraise=(OpenRouterDailyLimit,),
+        )
+        self._test_fields = (str(vacancy_id), dict(fields))
+        return fields
+
     def _solve_vacancy_test(
         self,
         vacancy_id: str | int,
         resume_hash: str,
         letter: str = "",
+        *,
+        vacancy: dict[str, Any] | None = None,
+        resume: dict[str, Any] | None = None,
+        candidate_name: str = "",
     ) -> dict[str, Any]:
         """Загружает тест, ждет паузу и отправляет отклик."""
         response_url = f"https://hh.ru/applicant/vacancy_response?vacancyId={vacancy_id}&startedWithQuestion=false&hhtmFrom=vacancy"
@@ -1840,65 +1926,11 @@ suitable = true, если:
             "letter": letter,
         }
 
-        for task in test_data["tasks"]:
-            field_name = f"task_{task['id']}"
-            solutions = task.get("candidateSolutions") or []
-            question = (task.get("description") or "").strip()
-
-            if solutions:
-                if self.cover_letter_ai:
-                    options = "\n".join(
-                        [
-                            f"{s['id']}: {strip_tags(s['text'])}"
-                            for s in solutions
-                        ]
-                    )
-                    prompt = (
-                        f"Вопрос: {question}\n"
-                        f"Варианты:\n{options}\n"
-                        f"Выбери ID правильного ответа. Пришли только ID."
-                    )
-                    ai_answer = self.cover_letter_ai.complete(prompt).strip()
-                    # Ищем ID в ответе AI на случай лишнего текста
-                    match = re.search(r"\d+", ai_answer)
-                    selected_id = (
-                        match.group(0) if match else solutions[0]["id"]
-                    )
-                    payload[field_name] = selected_id
-                else:
-                    yes_solution = next(
-                        filter(lambda x: x["text"].lower() == "да", solutions),
-                        None,
-                    )
-
-                    payload[field_name] = (
-                        yes_solution["id"]
-                        if yes_solution
-                        # По статистике правильный ответ в большинстве случаев
-                        # находится посередине
-                        else solutions[len(solutions) // 2]["id"]
-                    )
-            else:
-                # Рандомные эмоджи
-                # payload[f"{field_name}_text"] = "".join(
-                #     chr(random.randint(0x1F300, 0x1F64F))
-                #     for _ in range(random.randint(3, 15))
-                # )
-
-                if "://" in question:
-                    answer = rand_text(
-                        "{{Простите|Извините}, но я не перехожу по {внешним|сторонним} ссылкам, так как {опасаюсь взлома|не хочу {быть взломанным|подхватить вирус|чтобы у меня {со|с банковского} счета украли деньги}}.|У меня нет времени на заполнение анкет и гуглодоков}"
-                    )
-                elif self.cover_letter_ai:
-                    prompt = f"Дай краткий и профессиональный ответ на вопрос: {question}"
-                    answer = self.cover_letter_ai.complete(prompt)
-                    ## добавляем ответ AI на вопрос теста##
-                    logger.debug("AI ответ= %r", answer)
-                # Тупоеблые любят вопросы с ответами да/нет, где ответ да является правильным в большинстве случаев.
-                else:
-                    answer = "Да"
-
-                payload[f"{field_name}_text"] = answer
+        payload.update(
+            self._test_answer_fields(
+                vacancy_id, test_data["tasks"], vacancy, resume, candidate_name
+            )
+        )
 
         logger.debug(f"{payload = }")
 
