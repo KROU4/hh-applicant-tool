@@ -400,10 +400,14 @@ def test_vacancy_sources_priority_and_dedup():
     ids = [v["id"] for v in op._get_vacancies(resume_id="r1")]
 
     assert ids == ["1", "2", "3", "4"]
+    # Рекомендации: сначала регион, затем остальные регионы
     assert calls[0][0] == "/resumes/r1/similar_vacancies"
     assert "text" not in calls[0][1] and "search_field" not in calls[0][1]
-    assert calls[1][1]["area"] == ["16"] and calls[1][1]["text"] == "llm"
-    assert "area" not in calls[2][1]
+    assert calls[0][1]["area"] == ["16"]
+    assert calls[1][0] == "/resumes/r1/similar_vacancies"
+    assert "text" not in calls[1][1] and "area" not in calls[1][1]
+    assert calls[2][1]["area"] == ["16"] and calls[2][1]["text"] == "llm"
+    assert "area" not in calls[3][1] and calls[3][1]["text"] == "llm"
 
 
 
@@ -425,8 +429,11 @@ def test_other_countries_remote_only_and_recommendations_in_region():
     op._get_search_params = lambda page: {"page": page, "text": "llm"}
     list(op._get_vacancies(resume_id="r1"))
     assert calls[0][0].endswith("similar_vacancies") and calls[0][1]["area"] == ["16"]
-    assert calls[1][1]["area"] == ["16"]
-    assert calls[2][1]["work_format"] == ["REMOTE"] and "area" not in calls[2][1]
+    # Рекомендации из других стран — тоже только удалёнка
+    assert calls[1][0].endswith("similar_vacancies")
+    assert calls[1][1]["work_format"] == ["REMOTE"] and "area" not in calls[1][1]
+    assert calls[2][1]["area"] == ["16"]
+    assert calls[3][1]["work_format"] == ["REMOTE"] and "area" not in calls[3][1]
 
     calls.clear()
     op.other_areas = "none"

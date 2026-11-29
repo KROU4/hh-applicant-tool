@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import collections
+import hashlib
 import html
 import logging
 import random
@@ -66,6 +68,88 @@ WEB_AUTH_EXPIRED_MARKER = "🔑 Сессия сайта hh.ru истекла"
 # Ошибки, которые зависят не от вакансии: письмо пишется заново, лимит
 # освободится — такие вакансии пробуем снова
 RETRYABLE_APPLY_ERRORS = {"too-long-letter", "negotiations-limit-exceeded"}
+# Инженерное название: такие рекомендации hh проходят фильтр ключевых слов
+ENGINEERING_ROLE_RE = re.compile(
+    r"разработчик|developer|engineer|инженер|программист|architect|архитектор|\bswe\b|\bsde\b",
+    re.IGNORECASE,
+)
+_KEYWORD_SEPARATORS_RE = re.compile(r"\[- \]\?|\[- \]|\\s\*|\\s\+")
+_KEYWORD_RE = re.compile(r"(?:[^\W_]|[ .+#/-])+")
+
+
+def keywords_from_regex(pattern: str | None, limit: int = 60) -> list[str]:
+    """Слова из регулярки ключевых слов владельца (для промпта AI-фильтра).
+
+    Берутся простые альтернативы верхнего уровня; условия со скобками и
+    якорями пропускаются. Обрубки слов («искусственн интеллект») допустимы.
+    """
+    alternatives: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_class = False
+    i = 0
+    text = pattern or ""
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            buf.append(text[i : i + 2])
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(depth - 1, 0)
+        elif ch == "|" and depth == 0:
+            alternatives.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    alternatives.append("".join(buf))
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for alt in alternatives:
+        if any(c in alt for c in "(^$"):
+            continue
+        word = alt.replace("\\b", "").replace("\\w*", "").replace("\\w+", "")
+        word = _KEYWORD_SEPARATORS_RE.sub(" ", word)
+        word = word.replace("\\.", ".").replace("\\#", "#").replace("\\+", "+")
+        word = " ".join(word.split())
+        if not (2 <= len(word) <= 40) or not _KEYWORD_RE.fullmatch(word):
+            continue
+        key = word.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(word)
+        if len(result) >= limit:
+            break
+    return result
+
+
+class _Pushback:
+    """Итератор с возвратом: push(x) — следующий next() вернёт x."""
+
+    def __init__(self, iterable):
+        self._iterator = iter(iterable)
+        self._pushed: list = []
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._pushed:
+            return self._pushed.pop()
+        return next(self._iterator)
+
+    def push(self, item) -> None:
+        self._pushed.append(item)
 
 
 def is_permanent_apply_error(status: int | None, error: str | None) -> bool:
@@ -225,6 +309,8 @@ class Operation(BaseOperation):
     # Подходящие вакансии с тестом, пропущенные из-за этого за запуск (id)
     _tests_skipped: frozenset[str] | set[str] = frozenset()
     captcha_paused: bool = False
+    # Дневной лимит моделей AI исчерпан — прогон остановлен до следующего
+    ai_limit_reached: bool = False
     # Контакт в конце AI-письма (например, ссылка на Telegram)
     letter_contact: str = ""
     # Регулярка ключевых слов: без совпадения вакансия пропускается
@@ -750,6 +836,8 @@ class Operation(BaseOperation):
             return ", ".join(
                 s["name"] for s in key_skills_data if s.get("name")
             )
+        except VacancyCaptcha:
+            raise
         except Exception as e:
             logger.warning(
                 "Не удалось получить key_skills вакансии %s: %s", vacancy_id, e
@@ -782,7 +870,8 @@ class Operation(BaseOperation):
 
     def _ask_ai_suitability(
         self, prompt: str, vacancy_name: str, log_suffix: str = ""
-    ) -> bool:
+    ) -> bool | None:
+        """None — дневной лимит AI исчерпан: решения нет, это не отказ."""
 
         MAX_RETRIES = 3
 
@@ -821,9 +910,10 @@ class Operation(BaseOperation):
                 continue
 
             except OpenRouterDailyLimit as e:
-                # Без фильтра откликнулись бы на всё подряд
-                logger.error("AI %s недоступен, вакансия пропущена: %s", log_suffix, e)
-                return False
+                # Без фильтра откликнулись бы на всё подряд, а отказ записал бы
+                # вакансию в отклонённые навсегда
+                logger.error("AI %s недоступен: %s", log_suffix, e)
+                return None
             except AIError as e:
                 # ChatOpenAI уже делает retry для 429, поэтому здесь только логируем
                 logger.error("Ошибка AI %s: %s", log_suffix, e)
@@ -870,7 +960,7 @@ class Operation(BaseOperation):
     # КТО ЭТО ПРОЧИТАЛ ТОТ ПИД@РАС
     def _is_vacancy_suitable_heavy(
         self, vacancy: dict, log_suffix: str = "(heavy)"
-    ) -> bool:
+    ) -> bool | None:
         full_vacancy = None
         if vacancy.get("id"):
             full_vacancy = self._full_vacancy(vacancy["id"])
@@ -885,7 +975,7 @@ class Operation(BaseOperation):
             prompt, vacancy.get("name", ""), log_suffix
         )
 
-    def _is_vacancy_suitable_light(self, vacancy: dict) -> bool:
+    def _is_vacancy_suitable_light(self, vacancy: dict) -> bool | None:
         # Контекст уже начинается с «Вакансия: …»
         prompt = self._build_vacancy_context(vacancy, include_full=False)
         return self._ask_ai_suitability(
@@ -920,11 +1010,25 @@ class Operation(BaseOperation):
 {resume_analysis}
 """
 
-    def _build_filter_system_prompt_light(self, resume_analysis: str) -> str:
+    def _build_filter_system_prompt_light(
+        self, resume_analysis: str, keywords: list[str] | None = None
+    ) -> str:
         # Вакансии сюда приходят уже отобранными по ключевым и стоп-словам
         # кандидата. Прежняя версия требовала ещё и совпадения навыков и
         # отклоняла «ML-инженер», «MLOps Engineer», «Prompt-инженер» у
-        # AI-инженера: у многих вакансий навыков нет или они другие
+        # AI-инженера: у многих вакансий навыков нет или они другие.
+        # Без слов владельца модель отклоняла «Backend-разработчик» и
+        # «Senior Node.js Developer», хотя он сам ищет по python/node
+        keywords_block = (
+            "Кандидат сам ищет вакансии по этим словам в названии:\n"
+            f"{', '.join(keywords)}\n"
+            "Вакансия разработчика, инженера или программиста, в названии которой есть\n"
+            "одно из этих слов, ему подходит, даже если её стек шире или частично\n"
+            "отличается от резюме. Такой вакансии отказывай, только если работа по сути\n"
+            "не разработка и не инженерия.\n\n"
+            if keywords
+            else ""
+        )
         return f"""
 Ты делаешь грубую проверку: подходит ли вакансия кандидату по роли.
 Вакансии уже отобраны по ключевым словам кандидата. Твоя задача —
@@ -943,7 +1047,7 @@ suitable = true, если:
 - у кандидата есть хотя бы часть технологий из названия вакансии
 - навыков у вакансии нет или они другие: это не повод отказывать, решай по названию
 
-suitable = false, только если работа по сути другая, чем у кандидата.
+{keywords_block}suitable = false, только если работа по сути другая, чем у кандидата.
 Например, для разработчика или инженера чужая работа — это:
 - продажи, маркетинг, контент, SMM, дизайн, видео, копирайтинг
 - преподавание, курсы, наставничество, рекрутинг
@@ -960,6 +1064,44 @@ suitable = false, только если работа по сути другая,
 Кандидат:
 {resume_analysis}
 """
+
+    def _reset_ai_rejected_if_prompt_changed(
+        self, resume_id: str, system_prompt: str
+    ) -> None:
+        """Отказ AI действителен только для промпта, который его вынес.
+
+        Промпт строится из резюме, ключевых слов и инструкций, а не из ответов
+        модели: между обычными прогонами он не меняется, а после правки резюме
+        или ключевых слов отказы нужно пересмотреть.
+        """
+        try:
+            key = f"ai_filter_prompt:{resume_id}"
+            digest = hashlib.sha256(
+                f"{self.ai_filter}\n{system_prompt}".encode()
+            ).hexdigest()[:16]
+            settings = self.tool.storage.settings
+            if settings.get_value(key) == digest:
+                return
+            repo = self.tool.storage.skipped_vacancies
+            cur = repo.conn.execute(
+                f"DELETE FROM {repo.table_name} WHERE reason = ? AND resume_id IN (?, '')",
+                (AI_REJECTED_REASON, resume_id),
+            )
+            repo.conn.commit()
+            settings.set_value(key, digest)
+            logger.info(
+                "Промпт AI-фильтра изменился: сброшено отказов AI: %d",
+                cur.rowcount,
+            )
+        except Exception as ex:
+            logger.warning("Не удалось сбросить отказы AI: %s", ex)
+
+    def _stop_on_ai_limit(self) -> None:
+        logger.warning(
+            "AI-фильтр недоступен: дневной лимит моделей исчерпан, прогон остановлен"
+        )
+        print("⛔ Дневной лимит AI исчерпан — отклики продолжатся в следующем прогоне")
+        self.ai_limit_reached = True
 
     def _apply_vacancies(self) -> int | None:
         resumes: list[datatypes.Resume] = self.tool.get_resumes()
@@ -997,7 +1139,7 @@ suitable = false, только если работа по сути другая,
                 break
             if self.max_responses and self.total_applied >= self.max_responses:
                 break
-            if self.captcha_paused:
+            if self.captcha_paused or self.ai_limit_reached:
                 break
 
         # Синхронизация откликов
@@ -1026,6 +1168,7 @@ suitable = false, только если работа по сути другая,
         print("🚀 Начинаю рассылку откликов для резюме:", resume["title"])
         applied_count = 0
         limit_reached = False
+        stats: collections.Counter[str] = collections.Counter()
 
         placeholders = {
             "first_name": user.get("first_name") or "",
@@ -1070,7 +1213,13 @@ suitable = false, только если работа по сути другая,
                 )
             else:
                 system_prompt = self._build_filter_system_prompt_light(
-                    resume_analysis
+                    resume_analysis, keywords_from_regex(self.included_filter)
+                )
+
+            # Пустой разбор — резюме не загрузилось, промпт временный
+            if resume_analysis:
+                self._reset_ai_rejected_if_prompt_changed(
+                    resume["id"], system_prompt
                 )
 
             logger.debug(
@@ -1087,9 +1236,16 @@ suitable = false, только если работа по сути другая,
             if self.args.ai_rate_limit:
                 self.vacancy_filter_ai.rate_limit = self.args.ai_rate_limit
 
-        for vacancy in self._get_vacancies(resume_id=resume["id"]):
+        # Вакансию, на которой hh спросил капчу до готовности письма, проходим
+        # заново с первой проверки — один раз
+        vacancies = _Pushback(self._get_vacancies(resume_id=resume["id"]))
+        captcha_requeued: set[str] = set()
+        for vacancy in vacancies:
             # С предыдущей вакансией закончили — её данные больше не нужны
             self._forget_vacancies()
+            letter = ""
+            ready_to_apply = False
+            stats["seen"] += 1
             if (
                 getattr(self, "_cancel_event", None)
                 and self._cancel_event.is_set()
@@ -1140,6 +1296,7 @@ suitable = false, только если работа по сути другая,
                 relations = vacancy.get("relations", [])
 
                 if relations:
+                    stats["already_applied"] += 1
                     logger.debug(
                         "Пропускаем вакансию с откликом: %s",
                         vacancy["alternate_url"],
@@ -1160,6 +1317,7 @@ suitable = false, только если работа по сути другая,
                     continue
 
                 if redirect_url := vacancy.get("response_url"):
+                    stats["external"] += 1
                     logger.debug(
                         "Пропускаем вакансию %s с перенаправлением: %s",
                         vacancy["alternate_url"],
@@ -1187,6 +1345,7 @@ suitable = false, только если работа по сути другая,
                         "Вакансия не содержит ключевых слов: %s",
                         vacancy["alternate_url"],
                     )
+                    stats["no_keywords"] += 1
                     self._save_skipped_vacancy(
                         vacancy, "included_filter", resume["id"]
                     )
@@ -1198,6 +1357,7 @@ suitable = false, только если работа по сути другая,
                         vacancy["alternate_url"],
                     )
 
+                    stats["stop_words"] += 1
                     self._save_skipped_vacancy(
                         vacancy, "excluded_filter", resume["id"]
                     )
@@ -1228,6 +1388,7 @@ suitable = false, только если работа по сути другая,
                             "Вакансия уже была отклонена ранее: %s",
                             vacancy["alternate_url"],
                         )
+                        stats["ai_rejected"] += 1
                         print(
                             "⏩ Вакансия уже отклонена ранее",
                             vacancy["alternate_url"],
@@ -1241,6 +1402,12 @@ suitable = false, только если работа по сути другая,
                     else:
                         is_suitable = self._is_vacancy_suitable_light(vacancy)
 
+                    if is_suitable is None:
+                        # Без AI нет ни фильтра, ни писем: перебор остального
+                        # пула только тратит запросы к hh
+                        self._stop_on_ai_limit()
+                        break
+
                     if not is_suitable:
                         logger.info(
                             "Вакансия отклонена AI фильтром (%s): %s",
@@ -1252,6 +1419,7 @@ suitable = false, только если работа по сути другая,
                             vacancy["alternate_url"],
                         )
 
+                        stats["ai_rejected"] += 1
                         self._save_skipped_vacancy(
                             vacancy, AI_REJECTED_REASON, resume["id"]
                         )
@@ -1356,6 +1524,9 @@ suitable = false, только если работа по сути другая,
                     )
                     continue
 
+                # Фильтры пройдены, письмо готово: капча дальше — это капча
+                # на отправке, её повтор с этим письмом корректен
+                ready_to_apply = True
                 test_handled = False
                 if not self._pace_apply():
                     logger.info("Операция отменена пользователем")
@@ -1531,6 +1702,20 @@ suitable = false, только если работа по сути другая,
                     )
                     self.captcha_paused = True
                     break
+                if not ready_to_apply:
+                    # Капча на фильтре или письме: отклика с этим письмом ещё
+                    # нет, поэтому вакансия проходит все проверки заново
+                    wait = random.uniform(*self.captcha_cooldown)
+                    cancel = getattr(self, "_cancel_event", None)
+                    if cancel is not None:
+                        if cancel.wait(wait):
+                            break
+                    else:
+                        time.sleep(wait)
+                    if vacancy["id"] not in captcha_requeued:
+                        captcha_requeued.add(vacancy["id"])
+                        vacancies.push(vacancy)
+                    continue
                 # Капча решена — повторяем именно эту вакансию, иначе решение
                 # потрачено впустую. hh после капчи подозрителен, поэтому
                 # сначала выжидаем.
@@ -1559,6 +1744,9 @@ suitable = false, только если работа по сути другая,
                 logger.warning(ex)
             except (BadResponse, AIError) as ex:
                 logger.error(ex)
+                if isinstance(ex, OpenRouterDailyLimit):
+                    self._stop_on_ai_limit()
+                    break
             except requests.RequestException as ex:
                 # Сбой сети или защита сайта на одной вакансии не должны
                 # обрывать весь прогон
@@ -1579,6 +1767,20 @@ suitable = false, только если работа по сути другая,
         print(
             f"✅️ Закончили рассылку для резюме: {resume['title']}. Отправлено: {applied_count}"
         )
+        # Видно, на какой стадии теряются вакансии. «Отправлено:» здесь писать
+        # нельзя: бот суммирует такие числа и посчитал бы отклики дважды
+        summary = [f"Просмотрено: {stats['seen']}"]
+        for key, label in (
+            ("already_applied", "уже откликались"),
+            ("no_keywords", "без ключевых слов"),
+            ("stop_words", "стоп-слова"),
+            ("ai_rejected", "AI отклонил"),
+            ("external", "отклик на сайте работодателя"),
+        ):
+            if stats[key]:
+                summary.append(f"{label}: {stats[key]}")
+        summary.append(f"новых откликов: {applied_count}")
+        print("📊 " + " · ".join(summary))
         if self._tests_skipped:
             # Итог за весь запуск (разные вакансии), бот берёт последний/max
             print(
@@ -1949,17 +2151,8 @@ suitable = false, только если работа по сути другая,
         self, resume_id: str | None = None
     ) -> Iterator[SearchVacancy]:
         similar = f"/resumes/{resume_id}/similar_vacancies"
-        queries = self._queries()
-        if not queries:
-            yield from self._paginate(similar, {})
-            return
-
-        priority_area = getattr(self, "priority_area", None)
-        if self.area:
-            priority_area = None
-        other_areas = getattr(self, "other_areas", None) or "all"
-        orders = self._search_orders()
-        local_any_format = bool(getattr(self, "local_any_format", False))
+        # Рекомендации hh этого резюме (см. _is_included)
+        self._recommended_ids: set[str] = set()
         if not hasattr(self, "_all_fields_ids"):
             self._all_fields_ids = set()
         seen: set[str] = set()
@@ -1970,6 +2163,7 @@ suitable = false, только если работа по сути другая,
             pages: int,
             text: str | None = None,
             field: str | None = None,
+            recommended: bool = False,
         ) -> Iterator[SearchVacancy]:
             """Помечает вакансии из запросов «по всем полям».
 
@@ -1982,23 +2176,44 @@ suitable = false, только если работа по сути другая,
                 seen.add(vacancy["id"])
                 if text is not None and field is None:
                     self._all_fields_ids.add(vacancy["id"])
+                if recommended:
+                    self._recommended_ids.add(vacancy["id"])
                 yield vacancy
 
+        queries = self._queries()
+        if not queries:
+            yield from emit(similar, {}, self.total_pages, recommended=True)
+            return
+
+        priority_area = getattr(self, "priority_area", None)
+        if self.area:
+            priority_area = None
+        other_areas = getattr(self, "other_areas", None) or "all"
+        orders = self._search_orders()
+        local_any_format = bool(getattr(self, "local_any_format", False))
+
         # Рекомендации hh под резюме: самое релевантное, но не единственный
-        # источник — новые вакансии hh подмешивает туда не сразу
+        # источник — новые вакансии hh подмешивает туда не сразу. Сначала
+        # локальные, затем остальные регионы — иначе при приоритетном регионе
+        # рекомендации из других стран не попадали в прогон вовсе
         if getattr(self, "recommended_first", False) and resume_id:
-            recommended = {"text": None, "search_field": None}
-            if priority_area:
-                recommended["area"] = list(priority_area)
-                if local_any_format:
-                    recommended["work_format"] = None
+            pages = min(self.total_pages, SEARCH_QUERY_PAGES)
             for order in orders:
-                overrides = dict(recommended)
+                overrides: dict[str, Any] = {"text": None, "search_field": None}
                 if order:
                     overrides["order_by"] = order
-                yield from emit(
-                    similar, overrides, min(self.total_pages, SEARCH_QUERY_PAGES)
-                )
+                if not priority_area:
+                    yield from emit(similar, overrides, pages, recommended=True)
+                    continue
+                local = dict(overrides, area=list(priority_area))
+                if local_any_format:
+                    local["work_format"] = None
+                yield from emit(similar, local, pages, recommended=True)
+                if other_areas == "all":
+                    yield from emit(similar, overrides, pages, recommended=True)
+                elif other_areas == "remote":
+                    remote = dict(overrides, work_format=["REMOTE"])
+                    yield from emit(similar, remote, pages, recommended=True)
 
         for field, text, query_pages in queries:
             for order in orders:
@@ -2238,6 +2453,12 @@ suitable = false, только если работа по сути другая,
 
     def _is_included(self, vacancy: SearchVacancy) -> bool:
         if not self.included_filter:
+            return True
+        # hh сам подобрал вакансию под резюме; ключевые слова защищают от
+        # мусора текстового поиска («Агент по недвижимости» по слову ai)
+        if vacancy.get("id") in getattr(
+            self, "_recommended_ids", ()
+        ) and ENGINEERING_ROLE_RE.search(vacancy.get("name") or ""):
             return True
         pattern = re.compile(self.included_filter, re.IGNORECASE)
         if self._searches_in_name(vacancy):
