@@ -285,6 +285,9 @@ class ApiClient(BaseClient):
     # принял ли hh ответ. Пока True — запрос повторяется.
     captcha_handler: Callable[[str], bool] | None = None
     max_captcha_attempts: int = 3
+    # Обновление токена при Forbidden: возвращает, сменился ли токен (взят
+    # с диска после соседнего процесса или обновлён). Пока True — один повтор.
+    token_renewer: Callable[[], bool] | None = None
     _captcha_lock: Lock = dataclasses.field(
         default_factory=Lock, init=False, repr=False
     )
@@ -350,6 +353,12 @@ class ApiClient(BaseClient):
                     raise
             # TODO: добавить класс для ошибок типа AccessTokenExpired
             except errors.Forbidden as ex:
+                if self.token_renewer is not None:
+                    # Токен жив и совпадает с диском — это отказ hh в доступе
+                    if not self.token_renewer():
+                        raise
+                    logger.info("токен обновлён, повторяем запрос")
+                    return do_request()
                 if not self.is_access_expired or not self.refresh_token:
                     raise ex
                 logger.info("try to refresh access_token")
@@ -360,7 +369,8 @@ class ApiClient(BaseClient):
 
     def handle_access_token(self, token: AccessToken) -> None:
         for field in ("access_token", "refresh_token", "access_expires_at"):
-            if field in token and hasattr(self, field):
+            # Ответ без refresh_token не должен его обнулять
+            if token.get(field) is not None and hasattr(self, field):
                 setattr(self, field, token[field])
 
     def refresh_access_token(self) -> None:

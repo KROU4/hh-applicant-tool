@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import re
 from typing import TYPE_CHECKING
 
 from ..main import BaseNamespace, BaseOperation
@@ -15,7 +14,6 @@ logger = logging.getLogger(__package__)
 
 # Маркер для Telegram-бота: токен жив, а веб-сессия hh.ru умерла
 WEB_SESSION_EXPIRED_MARKER = "🔑 Сессия сайта hh.ru истекла"
-WEB_SESSION_URL = "https://hh.ru/applicant/resumes"
 
 
 class Namespace(BaseNamespace):
@@ -32,8 +30,8 @@ class Operation(BaseOperation):
 
     def run(self, tool: HHApplicantTool, args: BaseNamespace) -> None:
         if tool.api_client.is_access_expired:
-            tool.api_client.refresh_access_token()
-            if not tool.save_token():
+            # Токен с диска тоже мог оказаться истёкшим, если блокировку не дали
+            if not tool.renew_token() or tool.api_client.is_access_expired:
                 print("⚠️ Токен не был обновлен!")
                 return 1
             print("✅ Токен успешно обновлен.")
@@ -52,11 +50,9 @@ class Operation(BaseOperation):
         Бот по маркеру сразу предложит войти по коду, не дожидаясь, пока
         прогон потеряет все вакансии с тестом.
         """
-        try:
-            page = tool.session.get("https://hh.ru")
-        except Exception:
-            return
-        # Страницы с redirectConfig бывают «авторизованы» частично, а на
-        # самом hh.ru неавторизованную сессию видно по login в состоянии
-        if not re.search(r'^\s+login: "', page.text, re.MULTILINE):
+        state = tool.check_web_session()
+        if state is False:
             print(WEB_SESSION_EXPIRED_MARKER)
+        elif state is None:
+            # Не знаем — не пугаем владельца входом по коду
+            logger.warning("Не удалось проверить сессию сайта hh.ru")
