@@ -119,7 +119,8 @@ def keywords_from_regex(pattern: str | None, limit: int = 60) -> list[str]:
             continue
         word = alt.replace("\\b", "").replace("\\w*", "").replace("\\w+", "")
         word = _KEYWORD_SEPARATORS_RE.sub(" ", word)
-        word = word.replace("\\.", ".").replace("\\#", "#").replace("\\+", "+")
+        # Экранированный знак (\., \#, \+, \-) — сам знак
+        word = re.sub(r"\\([^\w\s])", r"\1", word)
         word = " ".join(word.split())
         if not (2 <= len(word) <= 40) or not _KEYWORD_RE.fullmatch(word):
             continue
@@ -313,9 +314,9 @@ class Operation(BaseOperation):
     ai_limit_reached: bool = False
     # AI-клиент для ответов на анкету работодателя (создаётся при первой анкете)
     _test_answer_ai: Any = None
-    # Ответы на анкету последней вакансии (id, поля формы): повторная отправка
-    # с укороченным письмом не должна спрашивать AI заново
-    _test_fields: tuple[str, dict[str, str]] | None = None
+    # Ответы на анкету последней вакансии ((резюме, вакансия), поля формы):
+    # повторная отправка с укороченным письмом не должна спрашивать AI заново
+    _test_fields: tuple[tuple[str, str], dict[str, str]] | None = None
     # Контакт в конце AI-письма (например, ссылка на Telegram)
     letter_contact: str = ""
     # Регулярка ключевых слов: без совпадения вакансия пропускается
@@ -1841,18 +1842,22 @@ suitable = true, если:
         AI видит вакансию, резюме и решения кандидата: без них он отвечал
         заглушками («X ₽») и выдумывал личные факты.
         """
+        # Ответы строятся по резюме, поэтому оно входит в ключ
+        cache_key = (str((resume or {}).get("id") or ""), str(vacancy_id))
         cached = self._test_fields
-        if cached and cached[0] == str(vacancy_id):
+        if cached and cached[0] == cache_key:
             return dict(cached[1])
 
         ask = None
         context = ""
+        candidate_answers = ""
         if getattr(self, "cover_letter_ai", None):
             if self._test_answer_ai is None:
                 self._test_answer_ai = self.tool.get_cover_letter_ai(
                     vacancy_test.TEST_ANSWER_SYSTEM_PROMPT
                 )
             ask = self._test_answer_ai.complete
+            candidate_answers = self._candidate_answers()
             vacancy = vacancy or {}
             # Только из кэша: сетевой запрос здесь мог бы упереться в капчу,
             # а блок анкеты её не обрабатывает
@@ -1870,7 +1875,7 @@ suitable = true, если:
                 resume_text=strip_tags(self._analyze_resume_heavy(resume))
                 if resume
                 else "",
-                candidate_answers=self._candidate_answers(),
+                candidate_answers=candidate_answers,
             )
 
         fields = vacancy_test.answer_tasks(
@@ -1884,8 +1889,9 @@ suitable = true, если:
                 "Анкета: %s → %s", shorten(question, 160), shorten(answer, 400)
             ),
             reraise=(OpenRouterDailyLimit,),
+            private_notes=candidate_answers,
         )
-        self._test_fields = (str(vacancy_id), dict(fields))
+        self._test_fields = (cache_key, dict(fields))
         return fields
 
     def _solve_vacancy_test(

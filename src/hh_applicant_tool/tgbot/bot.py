@@ -493,7 +493,12 @@ class HHBot:
         tmp_path = path.with_name(path.name + ".upload.tmp")
         with FileLock(f"{path}.lock"):
             try:
-                tmp_path.write_bytes(content)
+                # В куках сессия сайта: файл читает только владелец
+                fd = os.open(
+                    tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600
+                )
+                with os.fdopen(fd, "wb") as fp:
+                    fp.write(content)
                 os.replace(tmp_path, path)
             finally:
                 tmp_path.unlink(missing_ok=True)

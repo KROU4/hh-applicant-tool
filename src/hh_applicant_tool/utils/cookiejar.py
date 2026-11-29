@@ -29,6 +29,10 @@ def _state_of(cookies: dict[CookieKey, Cookie]):
     return {k: (c.value, c.expires) for k, c in cookies.items()}
 
 
+def _pair(cookie: Cookie | None) -> tuple[str | None, int | None] | None:
+    return (cookie.value, cookie.expires) if cookie else None
+
+
 def _later(a: Cookie, b: Cookie) -> Cookie:
     # None (сессионная кука) меньше любого срока
     return b if (b.expires or -1) > (a.expires or -1) else a
@@ -81,22 +85,25 @@ class HHOnlyCookieJar(MozillaCookieJar):
                 merged.set_cookie(cookie)
             self._write_atomic(merged, filename, ignore_discard, ignore_expires)
 
-        with self._cookies_lock:
-            for key, cookie in result.items():
-                old = ours.get(key)
-                if old is None or (old.value, old.expires) != (
-                    cookie.value,
-                    cookie.expires,
-                ):
-                    self.set_cookie(cookie)
-            for domain, path, name in ours.keys() - result.keys():
-                try:
-                    self.clear(domain, path, name)
-                except KeyError:
-                    pass
-            # Снимок — то, что теперь на диске, а не текущий jar: изменения
-            # других потоков после слияния должны доехать при следующем save
-            self._snapshot = _state_of(result)
+            # Под той же блокировкой: иначе второй поток слил бы свои куки
+            # по старому снимку
+            with self._cookies_lock:
+                current = _by_key(self)
+                for key in ours.keys() | result.keys():
+                    old, new = ours.get(key), result.get(key)
+                    if _pair(current.get(key)) != _pair(old):
+                        # Куку успел поменять другой поток: она доедет при
+                        # следующем save
+                        continue
+                    if new is None:
+                        try:
+                            self.clear(*key)
+                        except KeyError:
+                            pass
+                    elif _pair(old) != _pair(new):
+                        self.set_cookie(new)
+                # Снимок — то, что теперь на диске, а не текущий jar
+                self._snapshot = _state_of(result)
 
     def _merge(
         self, filename: str, ours: dict[CookieKey, Cookie]
