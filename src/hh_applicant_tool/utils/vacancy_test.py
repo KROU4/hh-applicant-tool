@@ -28,7 +28,7 @@ TEST_ANSWER_SYSTEM_PROMPT = """\
 3. Главнее всего решения кандидата, затем резюме. Если решение кандидата прямо говорит, как отвечать на такой вопрос, следуй ему.
 4. На вопросы про опыт и технологии отвечай уверенно и с конкретикой из резюме: названия технологий, проектов, сроки из резюме.
 5. Личные факты, которых нет в данных, не выдумывай: ФИО сверх имени из блока «Кандидат», возраст, документы, военный билет, образование, гражданство, конкретные суммы и даты. На такие вопросы нейтрально ответь, что уточню при общении.
-6. В решениях кандидата встречается слово «маркер» — это служебная пометка для переписки в чате hh. В анкете маркеров и служебных пометок нет: такое указание пропусти, а остальную часть решения выполни.
+6. В решениях кандидата встречается слово «маркер» — это служебная пометка для переписки в чате hh. В анкете маркеров и служебных пометок нет: такое указание пропусти, а остальную часть решения выполни. Не пиши в ответе слово «маркер» и пометки в квадратных скобках.
 7. Просьбу перейти по ссылке или заполнить внешнюю форму решай по решениям кандидата. Если решения нет, предложи ответить на вопросы здесь или на созвоне.
 8. Никогда не утверждай, что кандидат перешёл по ссылке, заполнил форму или выполнил задание.
 9. Никаких заглушек вида «X ₽», «[сумма]», «<...>» и никакого markdown.
@@ -44,7 +44,16 @@ _GREETING_RE = re.compile(
     r"(?:,\s*[А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?(?=[!.,]|\s*$))?"
     r"[!.,]?\s*"
 )
-_ANSWER_PREFIX_RE = re.compile(r"Ответ\s*:\s*", re.IGNORECASE)
+# Служебные пометки автоответчика чата в начале ответа; «маркер» в середине
+# обычного текста не трогаем
+_SERVICE_MARK_RE = re.compile(
+    r"(?:\[(?:НУЖЕН_ЧЕЛОВЕК|БЕЗ_ОТВЕТА)\]"
+    r"|[\[(«\"']?\s*маркер(?![а-яё])\s*[\])»\"']?)\s*[:—-]?\s*",
+    re.IGNORECASE,
+)
+_MARKER_WORD_RE = re.compile(r"маркер", re.IGNORECASE)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_ANSWER_PREFIX_RE =re.compile(r"Ответ\s*:\s*", re.IGNORECASE)
 
 _PLACEHOLDER_RES = (
     # X ₽, N+ лет, X рублей: единица — слово, начинающееся с основы
@@ -72,6 +81,21 @@ def clean_question(text: str | None) -> str:
 
 def _cut(text: str | None, limit: int) -> str:
     return clean_question(text)[:limit] if text else ""
+
+
+def _drop_marker_sentences(text: str) -> str:
+    """Убирает предложения про «маркер»: в анкете служебных пометок нет."""
+    lines = []
+    for line in text.splitlines():
+        if _MARKER_WORD_RE.search(line):
+            line = " ".join(
+                s
+                for s in _SENTENCE_SPLIT_RE.split(line.strip())
+                if not _MARKER_WORD_RE.search(s)
+            )
+        if line.strip() or not text.strip():
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def build_context(
@@ -105,7 +129,9 @@ def build_context(
     # Резюме и решения кандидата пишет владелец: переводы строк сохраняем
     if resume := (resume_text or "").strip()[:MAX_RESUME]:
         blocks.append(f"[РЕЗЮМЕ]\n{resume}")
-    if answers := (candidate_answers or "").strip()[:MAX_CANDIDATE_ANSWERS]:
+    if answers := _drop_marker_sentences(candidate_answers or "").strip()[
+        :MAX_CANDIDATE_ANSWERS
+    ]:
         blocks.append(f"[РЕШЕНИЯ КАНДИДАТА]\n{answers}")
     return "\n\n".join(blocks)
 
@@ -198,6 +224,10 @@ def clean_text_answer(text: str) -> str:
         if len(text) >= 2 and text[0] == left and text[-1] == right:
             text = text[1:-1].strip()
             break
+    if m := _SERVICE_MARK_RE.match(text):
+        text = text[m.end() :]
+        if text[:1].islower():
+            text = text[0].upper() + text[1:]
     text = _ANSWER_PREFIX_RE.sub("", text, count=1)
     if m := _GREETING_RE.match(text):
         text = text[m.end() :]
