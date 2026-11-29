@@ -231,6 +231,15 @@ def test_fallback_choice():
         "Меня зовут <имя>",
         "Живу в {город}",
         "Ставка ____ в месяц",
+        "От X рублей",
+        "X долларов",
+        "Рассматриваю от N тысяч рублей",
+        "Опыт N+ лет",
+        "от X до Y",
+        "от Х – У",
+        "от X-Y",
+        "от X — Y",
+        "Ожидания: ___",
     ],
 )
 def test_has_placeholder_true(text):
@@ -249,6 +258,8 @@ def test_has_placeholder_true(text):
         "У кандидата 5 лет опыта",
         "Н. Новгород",
         "Работаю с Python и Go",
+        "Готов рассмотреть вилку компании, обсудим в Telegram",
+        "План Б: от 2 до 3 лет",
         "",
     ],
 )
@@ -281,6 +292,22 @@ def test_has_placeholder_false(text):
 )
 def test_clean_text_answer(raw, expected):
     assert clean_text_answer(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "От X рублей",
+        "X долларов",
+        "Рассматриваю от N тысяч рублей",
+        "Опыт N+ лет",
+        "от X до Y",
+        "Ожидания: ___",
+        "Ожидания: ____",
+    ],
+)
+def test_has_placeholder_after_cleaning(raw):
+    assert has_placeholder(clean_text_answer(raw))
 
 
 def test_clean_text_answer_truncates_on_sentence():

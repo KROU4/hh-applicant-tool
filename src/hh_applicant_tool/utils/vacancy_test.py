@@ -47,11 +47,14 @@ _GREETING_RE = re.compile(
 _ANSWER_PREFIX_RE = re.compile(r"Ответ\s*:\s*", re.IGNORECASE)
 
 _PLACEHOLDER_RES = (
-    # X ₽, Y $, N лет; буквенная единица — целое слово («У команды» не заглушка)
+    # X ₽, N+ лет, X рублей: единица — слово, начинающееся с основы
+    # («У команды» не заглушка: «к» должно быть целым словом)
     re.compile(
-        r"(?<![\w])[XYNХУН]\s?(?:[₽$€]|(?i:(?:руб|тыс|k|к|usd|byn|kzt|лет|года|год|мес)"
-        r"(?![A-Za-zА-Яа-яЁё])|р\.))"
+        r"(?<![\w])[XYNХУН]\+?\s?(?:[₽$€]|(?i:(?:(?:руб|тыс|долл|евро|мес|год|лет)"
+        r"[а-яё]*|k|к|usd|byn|kzt)(?![A-Za-zА-Яа-яЁё])|р\.))"
     ),
+    # от X до Y
+    re.compile(r"(?<![\w])[XYNХУН]\s*(?:до|[–—-])\s*[XYNХУН](?!\w)"),
     re.compile(r"[XХ]{3,}"),
     re.compile(r"\[[^\]\n]{1,60}\]|<[^>\n]{1,60}>|\{[^}\n]{1,60}\}"),
     re.compile(r"_{3,}"),
@@ -200,7 +203,9 @@ def clean_text_answer(text: str) -> str:
         text = text[m.end() :]
         if text[:1].islower():
             text = text[0].upper() + text[1:]
-    text = text.replace("**", "").replace("__", "")
+    text = text.replace("**", "")
+    # «___» — заглушка, её должен увидеть has_placeholder
+    text = re.sub(r"(?<!_)__(?!_)", "", text)
     text = re.sub(r"^#+[ \t]*", "", text, flags=re.MULTILINE)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return _truncate(text)
