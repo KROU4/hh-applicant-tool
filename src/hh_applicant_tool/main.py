@@ -11,6 +11,7 @@ import smtplib
 import sqlite3
 import sys
 import threading
+import time
 from collections.abc import Sequence
 from contextlib import contextmanager
 from functools import cached_property
@@ -38,13 +39,23 @@ from .constants import (
     LOG_FILENAME,
 )
 from .storage import StorageFacade
+from .utils import hhcaptcha
 from .utils.cookiejar import HHOnlyCookieJar
+from .utils.filelock import FileLock
 from .utils.log import setup_logger
 from .utils.mixins import MegaTool
 
 logger = logging.getLogger(__package__)
 
 OPERATIONS = "operations"
+# Аноним получает здесь 403, но с обычной страницей и userType: anonymous
+WEB_SESSION_CHECK_URL = "https://hh.ru/applicant/resumes"
+
+
+def _is_local_url(url: str | None) -> bool:
+    from urllib.parse import urlparse
+
+    return bool(url) and urlparse(url).hostname in ("localhost", "127.0.0.1", "::1")
 
 
 class Error(Exception):
@@ -72,6 +83,7 @@ class BaseNamespace(argparse.Namespace):
     openai_proxy_url: str
     openai_timeout: float
     openai_connect_timeout: float
+    captcha_auto: bool | None
     operation_run: Callable[[HHApplicantTool, BaseNamespace], None | int] | None
 
 
@@ -148,6 +160,13 @@ class HHApplicantTool(MegaTool):
             type=float,
             help="Таймаут соединения с OpenAI в секундах",
         )
+        parser.add_argument(
+            "--captcha-auto",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Автоматически решать капчу (OpenRouter, CapSolver). "
+            "С --no-captcha-auto капча сразу уходит человеку",
+        )
         subparsers = parser.add_subparsers(help="commands")
         package_dir = Path(__file__).resolve().parent / OPERATIONS
         for _, module_name, _ in iter_modules([str(package_dir)]):
@@ -167,8 +186,13 @@ class HHApplicantTool(MegaTool):
         parser.set_defaults(operation_run=None)
         return parser
 
+    # Пауза перед повторной проверкой веб-сессии (тесты ставят 0)
+    web_session_retry_delay = 3.0
+
     def __init__(self):
         self._parser = self._create_parser()
+        # Сколько капч уже решено автоматически в этом процессе
+        self._captcha_auto_count = 0
 
     @staticmethod
     def _proxy_url_to_dict(proxy_url: str | None) -> dict[str, str]:
@@ -216,7 +240,12 @@ class HHApplicantTool(MegaTool):
             logger.info("Use proxies for %s: %r", log_label, proxies)
             session.proxies = proxies
 
-        session.headers.update({"User-Agent": DESKTOP_USER_AGENT})
+        session.headers.update(
+            {
+                "User-Agent": DESKTOP_USER_AGENT,
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            }
+        )
         return session
 
     @cached_property
@@ -228,7 +257,16 @@ class HHApplicantTool(MegaTool):
 
         session.cookies = HHOnlyCookieJar(str(self.cookies_file))
         if self.cookies_file.exists():
-            session.cookies.load(ignore_discard=True, ignore_expires=True)
+            try:
+                session.cookies.load(ignore_discard=True, ignore_expires=True)
+            except OSError as ex:  # LoadError — подкласс OSError
+                # Битый файл не должен ронять все операции
+                logger.warning(
+                    "Не удалось прочитать куки из %s, начинаем без них: %s",
+                    self.cookies_file,
+                    ex,
+                )
+                session.cookies.clear()
 
         return session
 
@@ -278,16 +316,43 @@ class HHApplicantTool(MegaTool):
     def api_client(self) -> api.client.ApiClient:
         config = self.config
         token = config.get("token", {})
+        captcha_config = config.get("captcha") or {}
+        auto = (
+            self.captcha_auto
+            if self.captcha_auto is not None
+            else captcha_config.get("auto", True)
+        )
         return api.client.ApiClient(
             client_id=config.get("client_id"),
             client_secret=config.get("client_secret"),
             access_token=token.get("access_token"),
             refresh_token=token.get("refresh_token"),
             access_expires_at=token.get("access_expires_at"),
+            token_renewer=self.renew_token,
             delay=self.api_delay or config.get("api_delay"),
             user_agent=self.user_agent or self._device_user_agent(),
             session=self.session,
+            captcha_handler=self.handle_captcha if auto else None,
+            max_captcha_attempts=int(captcha_config.get("max_attempts") or 3),
         )
+
+    def handle_captcha(self, captcha_url: str) -> bool:
+        """Пробует решить капчу автоматически (OpenRouter, затем CapSolver)."""
+        captcha_config = self.config.get("captcha") or {}
+        limit = int(captcha_config.get("max_auto") or 50)
+        if self._captcha_auto_count >= limit:
+            logger.info(
+                "Автоматически решено %d капч за прогон — дальше решает человек",
+                self._captcha_auto_count,
+            )
+            return False
+        try:
+            solved = hhcaptcha.solve_with_ai(self, captcha_url)
+        except Exception as ex:
+            logger.warning("Автоматическое решение капчи не удалось: %s", ex)
+            return False
+        self._captcha_auto_count += 1
+        return solved
 
     def _device_user_agent(self) -> str:
         """Одно «устройство» на профиль.
@@ -358,27 +423,29 @@ class HHApplicantTool(MegaTool):
         # Если пользователь неавторизован содержит поля типа firstName, lastName и тд со значением None (все поля)
         return any(v is not None for v in account.values())
     
+    @staticmethod
+    def _initial_state(text: str) -> dict[str, Any] | None:
+        """JSON из <template id="HH-Lux-InitialState"> или None, если его нет или он не разбирается."""
+        try:
+            raw_config = text.split('id="HH-Lux-InitialState">')[1].split("</template>")[0]
+        except IndexError:
+            return None
+        # На проде шаблон приходит с кавычками-сущностями
+        if raw_config.startswith("{&#34;"):
+            raw_config = html.unescape(raw_config)
+        try:
+            state = json.loads(raw_config)
+        except ValueError:
+            return None
+        return state if isinstance(state, dict) else None
+
     def parse_redirect_config(self, response: requests.Response, check_auth: bool = True) -> dict[str, Any]:
         if response.status_code != 200:
             raise Error(f"Неожиданный код ответа: {response.status_code} {response.url}")
 
-        try:
-            raw_config = response.text.split('id="HH-Lux-InitialState">')[1].split('</template>')[0]
-        except IndexError:
+        config = self._initial_state(response.text)
+        if config is None:
             raise Error(f"Template with config not found on {response.url}")
-        
-        # Теперь кавычки всегда превращаются в сущности?
-        if raw_config.startswith('{&#34;'):
-           raw_config = html.unescape(raw_config)
-            
-        # import tempfile
-        # with tempfile.NamedTemporaryFile('w', delete=False, prefix='hh_config_', suffix='.json', dir='.', encoding='utf-8') as tmp_file:
-        #     tmp_file.write(raw_config)
-        #     file_path = tmp_file.name
-        #     print(file_path)
-        
-        config = json.loads(raw_config)
-        assert type(config) is dict
         assert "redirectConfig" in config
         if check_auth and not self._is_authenticated(config):
             raise Error("Авторизация истекла требуется новая!")
@@ -387,6 +454,60 @@ class HHApplicantTool(MegaTool):
 
     def get_redirect_config(self, url: str, check_auth: bool = True) -> dict[str, Any]:
         return self.parse_redirect_config(self.session.get(url), check_auth)
+
+    def check_web_session(self) -> bool | None:
+        """True — сайт видит нас вошедшими; False — анонимом; None — проверить не удалось."""
+        for attempt in range(2):
+            if attempt:
+                time.sleep(self.web_session_retry_delay)
+            try:
+                response = self.session.get(WEB_SESSION_CHECK_URL, timeout=30)
+            except requests.RequestException as ex:
+                logger.debug("Проверка сессии сайта: %s", ex)
+                continue
+            # Код ответа не смотрим: аноним получает 403 с обычной страницей
+            state = self._initial_state(response.text)
+            if not isinstance(state, dict):
+                continue
+            user_type = state.get("userType")
+            # False — только при явном анониме: иначе смена формата страницы
+            # снова дала бы ложное «сессия истекла»
+            if user_type == "anonymous":
+                return False
+            if isinstance(user_type, str) and user_type:
+                return True
+            if isinstance(state.get("account"), dict) and self._is_authenticated(state):
+                return True
+        return None
+
+    def renew_token(self) -> bool:
+        """Берёт с диска токен, обновлённый соседним процессом, или обновляет истёкший.
+
+        True — токен клиента сменился и запрос можно повторить.
+        """
+        client = self.api_client
+        token_before = client.access_token
+        with FileLock(self.config_path / ".token.lock", timeout=120) as lock:
+            # Пока ждали блокировку, токен мог обновить другой поток этого же процесса
+            changed = client.access_token != token_before
+            disk = utils.Config(self.config_path / CONFIG_FILENAME).get("token") or {}
+            # Только более поздний: сразу после входа свежий токен в памяти,
+            # а на диске ещё старый
+            if (
+                disk.get("access_token")
+                and disk["access_token"] != client.access_token
+                and (disk.get("access_expires_at") or 0) > (client.access_expires_at or 0)
+            ):
+                client.handle_access_token(disk)
+                # Иначе save_token в конце процесса переписал бы файл
+                self.config["token"] = dict(disk)
+                changed = True
+            # Одноразовый refresh-токен тратим только под блокировкой
+            if lock.locked and client.is_access_expired and client.refresh_token:
+                client.refresh_access_token()
+                self.save_token()
+                changed = True
+            return changed
 
     # TODO: добавить еще методов или те удалить?
 
@@ -446,7 +567,13 @@ class HHApplicantTool(MegaTool):
             # model/base_url/rate_limit там настроены под другого провайдера
             overrides = {
                 k: c[k]
-                for k in ("models", "temperature", "max_completion_tokens")
+                for k in (
+                    "models",
+                    "vision_models",
+                    "captcha_votes",
+                    "temperature",
+                    "max_completion_tokens",
+                )
                 if c.get(k) not in (None, "", [])
             }
             return self._init_openrouter_client(
@@ -454,12 +581,13 @@ class HHApplicantTool(MegaTool):
             )
 
         api_key = c.get("api_key")
-        if not api_key:
+        base_url = c.get("base_url")
+        # Локальным моделям (Ollama, llama.cpp) ключ не нужен
+        if not api_key and not _is_local_url(base_url):
             raise ValueError(
                 f"API-ключ не задан. Укажите 'api_key' в секции '{config_section}' конфигурации."
             )
 
-        base_url = c.get("base_url")
         if not base_url:
             raise ValueError(
                 f"Параметр 'base_url' обязателен для AI-конфигурации в секции '{config_section}'. "
@@ -519,6 +647,7 @@ class HHApplicantTool(MegaTool):
                 "rate_limit",
                 "temperature",
                 "max_completion_tokens",
+                "captcha_votes",
             )
             if c.get(key) is not None
         }
@@ -572,7 +701,9 @@ class HHApplicantTool(MegaTool):
         r = self.session.get(url or "https://hh.ru/")
         return self._extract_xsrf_token(r.text)
 
-    @cached_property
+    # Не кэшируется: слияние кук при сохранении может сменить куку _xsrf, и
+    # заголовок разошёлся бы с ней (403)
+    @property
     def xsrf_token(self) -> str:
         return self._get_xsrf_token()
 
@@ -703,8 +834,11 @@ class HHApplicantTool(MegaTool):
             logger.exception(e)
         finally:
             # Токен мог автоматически обновиться
-            if self.save_token():
-                logger.info("Токен был сохранен после обновления.")
+            try:
+                if self.save_token():
+                    logger.info("Токен был сохранен после обновления.")
+            except Exception as ex:
+                logger.error(f"Не удалось сохранить токен: {ex}")
 
             try:
                 self.save_cookies()

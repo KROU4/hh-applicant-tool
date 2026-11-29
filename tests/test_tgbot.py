@@ -14,6 +14,7 @@ from hh_applicant_tool.tgbot.bot import (
     in_hours,
     summarize_log,
 )
+from hh_applicant_tool.utils import hhcaptcha
 
 
 class FakeAPI:
@@ -397,6 +398,24 @@ def test_telegram_falls_back_to_plain_text():
     assert len(session.calls[-1]["text"]) <= 4096
 
 
+def test_captcha_without_image_sends_link(bot):
+    log = (
+        "WARNING hh запросил капчу: Captcha required: "
+        "https://hh.ru/account/captcha?state=abc\n"
+    )
+    bot._captcha_fallback(log)
+    text = bot.api.sent[-1][1]
+    assert "https://hh.ru/account/captcha?state=abc" in text
+
+
+def test_captcha_fallback_silent_when_image_exists(bot):
+    from hh_applicant_tool.utils import hhcaptcha
+
+    hhcaptcha.image_path(bot.config_path).write_bytes(b"PNG")
+    bot._captcha_fallback("hh запросил капчу: https://hh.ru/account/captcha")
+    assert bot.api.sent == []
+
+
 def test_redact_hides_bot_token():
     from hh_applicant_tool.tgbot.telegram import redact
 
@@ -476,14 +495,20 @@ def test_keywords_drive_search_and_filter(bot, tmp_path):
 
     args = build_apply_args(bot.state.get("apply"), tmp_path / "letter.txt")
     ns = HHApplicantTool()._parser.parse_args(args)
+    # Узкие запросы, а после них общий по всем ключевым словам: иначе
+    # вакансии по «python», «backend» из фильтра вообще не искались бы
     assert ns.search == 'llm OR rag OR "ai engineer"'
+    assert ns.search_queries
+    assert ns.search_order == "both"
     assert ns.included_filter == "llm|rag|ai[- ]?engineer"
     assert ns.search_field == ["name"]
 
     # Явный поиск важнее автоматического
     bot.state.set("apply", "search", "python")
     args = build_apply_args(bot.state.get("apply"), tmp_path / "letter.txt")
-    assert HHApplicantTool()._parser.parse_args(args).search == "python"
+    ns = HHApplicantTool()._parser.parse_args(args)
+    assert ns.search == "python"
+    assert ns.search_queries is None
 
 
 def test_priority_words_reach_apply(bot, tmp_path):
@@ -719,12 +744,26 @@ def test_captcha_pause_retries_in_an_hour(bot):
     )
     task = bot.runner.start("apply", "🚀 Отклики", ["apply-vacancies"])
     task.proc.alive = False
+    hhcaptcha.pending_path(bot.config_path).write_text("{}", encoding="utf-8")
     before = time.time()
     bot._on_task_finish(task, 3)
     assert bot.state.last_run("apply_next") == pytest.approx(before + 3600, abs=5)
-    text = bot.api.sent[-1][1]
-    assert "пауза — hh попросил капчу" in text
+    text = next(t for _, t, _ in bot.api.sent if "пауза — hh попросил капчу" in t)
     assert "Отправлено откликов: <b>1</b>" in text
+
+
+def test_expired_web_session_from_refresh_token_notifies_with_button(bot):
+    (bot.runner.logs_dir / "refresh_token.log").write_text(
+        "ℹ️ Токен не истек.\n🔑 Сессия сайта hh.ru истекла\n", encoding="utf-8"
+    )
+    task = bot.runner.start(
+        "refresh_token", "🔑 Обновление токена", ["refresh-token"], scheduled=True
+    )
+    task.proc.alive = False
+    bot._on_task_finish(task, 0)
+    text, markup = bot.api.sent[-1][1], bot.api.sent[-1][2]
+    assert "Сессия сайта hh.ru истекла" in text
+    assert markup["inline_keyboard"][0][0]["callback_data"] == "weblogin:start"
 
 
 def test_dry_run_is_limited_and_ignores_quota(bot):
@@ -867,6 +906,7 @@ def test_unanswered_captcha_backs_off_and_answer_resets(bot):
     (bot.runner.logs_dir / "apply.log").write_text("⏸ hh запросил капчу\n", encoding="utf-8")
     delays = []
     for _ in range(5):
+        hhcaptcha.pending_path(bot.config_path).write_text("{}", encoding="utf-8")
         task = bot.runner.start("apply", "🚀 Отклики", ["apply-vacancies"])
         task.proc.alive = False
         before = time.time()
@@ -921,3 +961,22 @@ def test_tasks_do_not_start_during_web_login(bot):
     assert "Идёт вход" in bot.start_task("apply")
     bot.handle_update(callback("weblogin:cancel"))
     assert not bot.web_login_active()
+
+
+def test_upload_cookies_replaces_file_atomically(bot):
+    cookies = bot.config_path / "cookies.txt"
+    cookies.write_text("старое содержимое", encoding="utf-8")
+    bot.api.files["c1"] = b"# Netscape HTTP Cookie File\n"
+    bot.handle_update(
+        {
+            "update_id": 4,
+            "message": {
+                "from": {"id": OWNER},
+                "chat": {"id": OWNER},
+                "document": {"file_id": "c1", "file_name": "cookies.txt"},
+            },
+        }
+    )
+    assert cookies.read_bytes() == b"# Netscape HTTP Cookie File\n"
+    assert not (bot.config_path / "cookies.txt.upload.tmp").exists()
+    assert "cookies.txt загружен" in bot.api.sent[-1][1]

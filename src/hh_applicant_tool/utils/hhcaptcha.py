@@ -16,9 +16,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import random
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from . import capsolver
 
 if TYPE_CHECKING:
     from ..main import HHApplicantTool
@@ -28,6 +32,14 @@ logger = logging.getLogger(__package__)
 HH_URL = "https://hh.ru"
 PENDING_FILENAME = "captcha_pending.json"
 IMAGE_FILENAME = "captcha.png"
+
+# Порядок решателей по умолчанию: сначала vision-модель. CapSolver на капче
+# hh (два искажённых русских слова) отвечал латиницей и не решил ни одной
+# капчи, поэтому включается только явно в конфиге.
+DEFAULT_PROVIDERS = ("openrouter",)
+DEFAULT_ATTEMPTS = 2
+# Пауза перед отправкой ответа — как будто человек вводил текст руками
+DEFAULT_SOLVE_DELAY = (4.0, 9.0)
 
 
 class CaptchaError(Exception):
@@ -119,14 +131,22 @@ def submit(tool: HHApplicantTool, answer: str) -> bool:
     info = load_pending(tool.config_path)
     if not info or not info.get("key"):
         raise CaptchaError("Нет капчи, ожидающей ответа")
+    # Форму отправляем как браузер: состояние в query, поля в теле, включая
+    # `_xsrf` и `isBot`. С одними query-параметрами hh отвечал 403 даже на
+    # верный текст.
     response = tool.session.post(
         f"{HH_URL}/account/captcha",
         params={
-            "captchaText": answer.strip(),
-            "captchaKey": info["key"],
+            "state": info["captcha_state"],
             "captchaState": info["captcha_state"],
             "backurl": info["backurl"],
             "failurl": info["failurl"],
+        },
+        data={
+            "_xsrf": tool.xsrf_token,
+            "captchaText": answer.strip(),
+            "captchaKey": info["key"],
+            "isBot": "false",
         },
         headers=_headers(tool, info["captcha_url"]),
         allow_redirects=False,
@@ -142,5 +162,164 @@ def submit(tool: HHApplicantTool, answer: str) -> bool:
     if accepted:
         clear(tool.config_path)
         return True
+    # hh на неверный ответ присылает JSON с уже новой капчей — берём её
+    state = _error_state(response)
+    if state:
+        info = {**info, "captcha_state": state}
     new_image(tool, info)
     return False
+
+
+def _error_state(response: Any) -> str | None:
+    """Новое состояние капчи из ответа hh на неверный текст."""
+    try:
+        data = response.json()
+    except (AttributeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return (data.get("hhcaptcha") or {}).get("captchaState") or None
+
+
+def solve_with_ai(
+    tool: HHApplicantTool,
+    captcha_url: str,
+    attempts: int | None = None,
+    pause: tuple[float, float] | None = None,
+) -> bool:
+    """Решает капчу автоматически и отправляет ответ.
+
+    Решатели перебираются по порядку: vision-модель (OpenRouter), затем
+    CapSolver. Между распознаванием и отправкой пауза, как при ручном вводе.
+    False — ни один решатель не справился: капчу решит владелец в Telegram,
+    картинка к этому моменту уже лежит в каталоге профиля.
+    """
+    providers = _providers(tool)
+    if not providers:
+        logger.debug("Автоматические решатели капчи не настроены")
+        return False
+
+    conf = tool.config.get("captcha") or {}
+    attempts = attempts or int(conf.get("attempts") or DEFAULT_ATTEMPTS)
+    if pause is None:
+        low, high = conf.get("solve_delay") or DEFAULT_SOLVE_DELAY
+        pause = (float(low), float(high))
+
+    prepare(tool, captcha_url)
+    # Сначала все попытки vision-модели, затем (если включён) CapSolver: неверный
+    # ответ одной модели не должен отменять другого решателя. После каждой
+    # ошибки hh уже выдал новую картинку — её и показывает следующий решатель.
+    for provider in providers:
+        for attempt in range(1, attempts + 1):
+            info = load_pending(tool.config_path)
+            if not info:
+                return False
+            try:
+                raw = _solve_provider(
+                    tool,
+                    provider,
+                    image_path(tool.config_path).read_bytes(),
+                    captcha_url,
+                )
+            except Exception as ex:
+                logger.warning("Решатель %s: %s", provider, ex)
+                break
+            answer = " ".join(raw.split())
+            if not answer:
+                new_image(tool, info)
+                continue
+            time.sleep(random.uniform(*pause))
+            if submit(tool, answer):
+                logger.info(
+                    "Капча решена (%s) с попытки %d", provider, attempt
+                )
+                return True
+            logger.info(
+                "Капча (%s): ответ %r неверный (попытка %d)",
+                provider,
+                answer,
+                attempt,
+            )
+    return False
+
+
+def configured_providers(tool: HHApplicantTool) -> list[str]:
+    """Настроенные решатели в заданном порядке; без ключей — не берём."""
+    return _providers(tool)
+
+
+def _providers(tool: HHApplicantTool) -> list[str]:
+    """Настроенные решатели в заданном порядке; без ключей — не берём."""
+    conf = tool.config.get("captcha") or {}
+    configured = conf.get("providers") or DEFAULT_PROVIDERS
+    result = []
+    for provider in configured:
+        provider = str(provider).lower()
+        if provider == "openrouter" and _openrouter_key(tool):
+            result.append(provider)
+        elif provider == "capsolver" and (tool.config.get("capsolver") or {}).get(
+            "api_key"
+        ):
+            result.append(provider)
+    return result
+
+
+def _openrouter_key(tool: HHApplicantTool) -> str:
+    # Секция цели перекрывает общий ключ роутера
+    captcha_ai = tool.config.get("openai_captcha") or {}
+    if captcha_ai.get("api_key"):
+        return captcha_ai["api_key"]
+    return (tool.config.get("openrouter") or {}).get("api_key") or ""
+
+
+def solve_image_text(
+    tool: HHApplicantTool, image: bytes, captcha_url: str
+) -> str:
+    """Распознаёт картинку перебором настроенных решателей, без отправки."""
+    last_error = "решатели не настроены"
+    for provider in _providers(tool):
+        try:
+            raw = _solve_provider(tool, provider, image, captcha_url)
+        except Exception as ex:
+            logger.warning("Решатель %s: %s", provider, ex)
+            last_error = str(ex)
+            continue
+        if text := " ".join(raw.split()):
+            return text
+    raise CaptchaError(last_error)
+
+
+def _solve_provider(
+    tool: HHApplicantTool, provider: str, image: bytes, captcha_url: str
+) -> str:
+    if provider == "openrouter":
+        ai = tool.get_captcha_ai()
+        if hasattr(type(ai), "solve_captcha_consensus"):
+            return ai.solve_captcha_consensus(image)
+        return ai.solve_captcha(image)
+
+    conf = tool.config.get("capsolver") or {}
+    return capsolver.solve_image(
+        conf.get("api_key") or "",
+        image,
+        website_url=captcha_url,
+        module=conf.get("module") or "common",
+        timeout=float(conf.get("timeout") or 60.0),
+        max_retries=int(conf.get("max_retries") or 3),
+        proxy_url=_proxy_url(tool),
+    )
+
+
+def _proxy_url(tool: HHApplicantTool) -> str | None:
+    """Прокси для CapSolver: свой из конфига или общий из окружения."""
+    if url := tool.config.get("capsolver", {}).get("proxy_url"):
+        return url
+    if url := tool.config.get("proxy_url"):
+        return url
+    return (
+        os.getenv("HTTPS_PROXY")
+        or os.getenv("https_proxy")
+        or os.getenv("HTTP_PROXY")
+        or os.getenv("http_proxy")
+    )
+

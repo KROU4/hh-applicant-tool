@@ -273,6 +273,7 @@ class TestCaptchaPause:
 
         op = _make_operation(max_responses=0)
         op.included_filter = r"llm"
+        op.tool.handle_captcha.return_value = False
 
         def api_get(url, *a, **k):
             if url == "/vacancies/2":
@@ -289,6 +290,47 @@ class TestCaptchaPause:
         assert op.tool.api_client.post.call_count == 1  # только вакансия 1
         assert not op.tool.storage.skipped_vacancies.save.called
         assert "hh запросил капчу" in capsys.readouterr().out
+
+    def test_solved_captcha_retries_the_same_vacancy(self, monkeypatch, capsys):
+        from hh_applicant_tool.api.errors import CaptchaRequired
+
+        from hh_applicant_tool.operations import apply_vacancies
+
+        monkeypatch.setattr(apply_vacancies.time, "sleep", lambda s: None)
+        op = _make_operation(max_responses=0)
+        op.captcha_cooldown = (0.0, 0.0)
+        op._solve_captcha_with_ai = MagicMock(return_value=True)
+        op.tool.api_client.post.side_effect = [CaptchaRequired(MagicMock(), {
+            "errors": [{"value": "captcha_required", "captcha_url": "https://hh.ru/account/captcha"}]
+        }), {}]
+        op._get_vacancies = lambda resume_id=None: iter([_make_vacancy(1)])
+        resume = {"id": "r1", "title": "Dev", "alternate_url": "u"}
+        user = {"first_name": "A", "last_name": "B", "email": "a@b.c", "phone": ""}
+        op._apply_resume(resume=resume, user=user, seen_employers=set())
+
+        # капча решена — вакансия повторена, а не потеряна
+        assert op.tool.api_client.post.call_count == 2
+        assert "после капчи" in capsys.readouterr().out
+
+    def test_failed_captcha_retry_pauses_run(self, tmp_path):
+        from hh_applicant_tool.api.errors import CaptchaRequired
+
+        op = _make_operation(max_responses=0)
+        op.tool.config_path = tmp_path
+        op.captcha_cooldown = (0.0, 0.0)
+        op._solve_captcha_with_ai = MagicMock(return_value=True)
+        op.tool.api_client.post.side_effect = CaptchaRequired(MagicMock(), {
+            "errors": [{"value": "captcha_required", "captcha_url": "https://hh.ru/account/captcha"}]
+        })
+        op._get_vacancies = lambda resume_id=None: iter([_make_vacancy(1)])
+        resume = {"id": "r1", "title": "Dev", "alternate_url": "u"}
+        user = {"first_name": "A", "last_name": "B", "email": "a@b.c", "phone": ""}
+        from hh_applicant_tool.utils import hhcaptcha
+
+        hhcaptcha.pending_path(tmp_path).write_text("{}", encoding="utf-8")
+        op._apply_resume(resume=resume, user=user, seen_employers=set())
+
+        assert op.captcha_paused
 
     def test_vacancy_is_fetched_once_per_run(self):
         op = _make_operation(max_responses=0)
@@ -358,10 +400,14 @@ def test_vacancy_sources_priority_and_dedup():
     ids = [v["id"] for v in op._get_vacancies(resume_id="r1")]
 
     assert ids == ["1", "2", "3", "4"]
+    # Рекомендации: сначала регион, затем остальные регионы
     assert calls[0][0] == "/resumes/r1/similar_vacancies"
     assert "text" not in calls[0][1] and "search_field" not in calls[0][1]
-    assert calls[1][1]["area"] == ["16"] and calls[1][1]["text"] == "llm"
-    assert "area" not in calls[2][1]
+    assert calls[0][1]["area"] == ["16"]
+    assert calls[1][0] == "/resumes/r1/similar_vacancies"
+    assert "text" not in calls[1][1] and "area" not in calls[1][1]
+    assert calls[2][1]["area"] == ["16"] and calls[2][1]["text"] == "llm"
+    assert "area" not in calls[3][1] and calls[3][1]["text"] == "llm"
 
 
 
@@ -383,8 +429,11 @@ def test_other_countries_remote_only_and_recommendations_in_region():
     op._get_search_params = lambda page: {"page": page, "text": "llm"}
     list(op._get_vacancies(resume_id="r1"))
     assert calls[0][0].endswith("similar_vacancies") and calls[0][1]["area"] == ["16"]
-    assert calls[1][1]["area"] == ["16"]
-    assert calls[2][1]["work_format"] == ["REMOTE"] and "area" not in calls[2][1]
+    # Рекомендации из других стран — тоже только удалёнка
+    assert calls[1][0].endswith("similar_vacancies")
+    assert calls[1][1]["work_format"] == ["REMOTE"] and "area" not in calls[1][1]
+    assert calls[2][1]["area"] == ["16"]
+    assert calls[3][1]["work_format"] == ["REMOTE"] and "area" not in calls[3][1]
 
     calls.clear()
     op.other_areas = "none"
@@ -498,6 +547,89 @@ def test_applies_are_spaced_out(monkeypatch):
     assert op.tool.api_client.post.call_count == 3
     # Первый отклик сразу, дальше — пауза перед каждым
     assert sleeps == [300.0, 300.0]
+
+
+def test_pauses_grow_after_captchas(monkeypatch):
+    from hh_applicant_tool.operations import apply_vacancies
+
+    clock = [1000.0]
+    sleeps = []
+
+    def fake_sleep(s):
+        sleeps.append(s)
+        clock[0] += s
+
+    monkeypatch.setattr(apply_vacancies.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(apply_vacancies.time, "sleep", fake_sleep)
+    monkeypatch.setattr(apply_vacancies.random, "uniform", lambda a, b: b)
+    op = _make_operation(max_responses=0)
+    op.apply_interval = (100.0, 100.0)
+    op._captcha_count = 2
+
+    assert op._pace_apply() is True  # первый отклик — сразу
+    assert op._pace_apply() is True
+    # фактор 1 + 0.75*2 = 2.5 -> пауза 250 с вместо 100
+    assert sleeps == [250.0]
+
+
+def test_test_vacancy_captcha_is_solved_and_retried(monkeypatch):
+    from hh_applicant_tool.operations import apply_vacancies
+
+    monkeypatch.setattr(apply_vacancies.time, "sleep", lambda s: None)
+    op = _make_operation(max_responses=0)
+    op.captcha_cooldown = (0.0, 0.0)
+    op._get_vacancy_tests = lambda url: {
+        "7": {"uidPk": "u", "guid": "g", "startTime": "1", "required": "false", "tasks": []}
+    }
+    op._solve_captcha_with_ai = MagicMock(return_value=True)
+    op.tool.session.post.side_effect = [
+        SimpleNamespace(
+            request=SimpleNamespace(method="POST"),
+            url="https://hh.ru/applicant/vacancy_response/popup",
+            status_code=403,
+            json=lambda: {"hhcaptcha": {"captchaState": "STATE"}},
+        ),
+        SimpleNamespace(
+            request=SimpleNamespace(method="POST"),
+            url="https://hh.ru/applicant/vacancy_response/popup",
+            status_code=200,
+            json=lambda: {"success": "true"},
+        ),
+    ]
+
+    result = op._solve_vacancy_test("7", "r1", "letter")
+
+    assert result["success"] == "true"
+    assert op.tool.session.post.call_count == 2
+    assert op._captcha_count == 1
+    op._solve_captcha_with_ai.assert_called_once_with(
+        "https://hh.ru/account/captcha?state=STATE"
+    )
+
+
+def test_test_vacancy_captcha_failure_prepares_image(monkeypatch):
+    from hh_applicant_tool.operations import apply_vacancies
+
+    monkeypatch.setattr(apply_vacancies.time, "sleep", lambda s: None)
+    op = _make_operation(max_responses=0)
+    op._get_vacancy_tests = lambda url: {
+        "7": {"uidPk": "u", "guid": "g", "startTime": "1", "required": "false", "tasks": []}
+    }
+    op._solve_captcha_with_ai = MagicMock(return_value=False)
+    op._prepare_captcha = MagicMock()
+    op.tool.session.post.return_value = SimpleNamespace(
+        request=SimpleNamespace(method="POST"),
+        url="https://hh.ru/applicant/vacancy_response/popup",
+        status_code=403,
+        json=lambda: {"hhcaptcha": {"captchaState": "STATE"}},
+    )
+
+    result = op._solve_vacancy_test("7", "r1", "letter")
+
+    assert result["_http_status"] == 403
+    op._prepare_captcha.assert_called_once_with(
+        "https://hh.ru/account/captcha?state=STATE"
+    )
 
 
 def test_stop_during_apply_pause_sends_nothing_more():
@@ -628,3 +760,287 @@ def test_priority_titles_go_first_from_all_sources():
     op.priority_filter = None
     names = [v["name"] for v in op._get_vacancies(resume_id="r1")]
     assert names[:2] == ["Python-разработчик", "LLM Engineer"]
+
+
+def test_parse_search_query_field_prefixes():
+    from hh_applicant_tool.operations.apply_vacancies import parse_search_query
+
+    assert parse_search_query("name:llm OR rag") == ("name", "llm OR rag")
+    assert parse_search_query("desc:python AND ai") == (None, "python AND ai")
+    assert parse_search_query("  llm  ") == (None, "llm")
+
+
+def test_search_queries_are_searched_separately_in_both_orders():
+    op = _make_operation(max_responses=0)
+    op.search = None
+    op.search_queries = [("name", "llm"), ("name", "rag")]
+    op.search_order = "both"
+    op.search_field = ["name"]
+    op.area = None
+    op.priority_area = None
+    op.recommended_first = False
+    op.total_pages = 5
+    calls = []
+
+    def api_get(url, params, *a, **k):
+        calls.append(dict(params))
+        # Одна вакансия в обеих выдачах: должна прийти один раз
+        items = [
+            {"id": "same", "name": "LLM Engineer"},
+            {"id": f"{params['text']}-{params['order_by']}", "name": params["text"]},
+        ]
+        return {"items": items, "found": len(items), "pages": 1}
+
+    op.tool.api_client.get.side_effect = api_get
+    op._get_search_params = lambda page: {"page": page, "per_page": 100}
+    names = [v["name"] for v in op._get_vacancies(resume_id="r1")]
+
+    assert [c["text"] for c in calls] == ["llm", "llm", "rag", "rag"]
+    assert [c["order_by"] for c in calls] == [
+        "relevance",
+        "publication_time",
+        "relevance",
+        "publication_time",
+    ]
+    assert [c["search_field"] for c in calls] == [["name"]] * 4
+    assert names.count("LLM Engineer") == 1
+
+
+def test_main_search_runs_after_narrow_queries_at_full_depth():
+    op = _make_operation(max_responses=0)
+    op.search = "python OR backend"
+    op.search_queries = [("name", "llm")]
+    op.search_order = "publication_time"
+    op.search_field = ["name"]
+    op.area = None
+    op.priority_area = None
+    op.recommended_first = False
+    op.total_pages = 4
+    op._all_fields_ids = set()
+    calls = []
+
+    def api_get(url, params, *a, **k):
+        calls.append(dict(params))
+        text, page = params["text"], params["page"]
+        items = [{"id": f"{text}-{page}", "name": f"{text} {page}"}]
+        return {"items": items, "found": 400, "pages": 4}
+
+    op.tool.api_client.get.side_effect = api_get
+    op._get_search_params = lambda page: {"page": page, "per_page": 100}
+    list(op._get_vacancies(resume_id="r1"))
+
+    texts = [c["text"] for c in calls]
+    # Узкий — на первые страницы, общий — на всю глубину --total-pages
+    assert texts == ["llm"] * 3 + ["python OR backend"] * 4
+    # Общий --search-field name: слова ищутся только в названии, описание
+    # (лишний просмотр вакансии и шаг к капче) не открываем
+    assert all(c["search_field"] == ["name"] for c in calls)
+    assert not op._all_fields_ids
+
+
+def test_only_ai_rejections_are_remembered():
+    from hh_applicant_tool.operations.apply_vacancies import AI_REJECTED_REASON
+
+    op = _make_operation(max_responses=0)
+    found = []
+
+    def find(**kwargs):
+        found.append(kwargs)
+        return []
+
+    op.tool.storage.skipped_vacancies.find.side_effect = find
+    assert op._is_vacancy_already_skipped({"id": "1"}, "r1") is False
+    # Пропуск по старым ключевым словам не блокирует вакансию навсегда
+    assert found and all(k["reason"] == AI_REJECTED_REASON for k in found)
+
+
+def test_light_filter_prompt_is_lenient():
+    op = _make_operation(max_responses=0)
+    prompt = op._build_filter_system_prompt_light("Должность: AI Engineer")
+    assert "Если сомневаешься — suitable = true" in prompt
+    assert "Должность: AI Engineer" in prompt
+
+
+def test_local_any_format_keeps_office_vacancies_in_priority_area():
+    op = _make_operation(max_responses=0)
+    op.search = None
+    op.search_queries = [("name", "llm")]
+    op.area = None
+    op.priority_area = ["16"]
+    op.other_areas = "remote"
+    op.local_any_format = True
+    op.recommended_first = False
+    op.total_pages = 1
+    calls = []
+
+    def api_get(url, params, *a, **k):
+        calls.append(dict(params))
+        return {"items": [], "found": 0, "pages": 1}
+
+    op.tool.api_client.get.side_effect = api_get
+    op._get_search_params = lambda page: {
+        "page": page,
+        "work_format": ["REMOTE", "HYBRID"],
+    }
+    list(op._get_vacancies(resume_id="r1"))
+
+    local, remote = calls
+    assert local["area"] == ["16"] and "work_format" not in local
+    assert "area" not in remote and remote["work_format"] == ["REMOTE"]
+
+
+class _FakeAnswerAI:
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.prompts: list[str] = []
+
+    def complete(self, prompt: str) -> str:
+        self.prompts.append(prompt)
+        return self.answers.pop(0)
+
+
+def _questionnaire_op(answers):
+    op = _make_operation(max_responses=0)
+    ai = _FakeAnswerAI(answers)
+    op.cover_letter_ai = object()
+    op.tool.get_cover_letter_ai = MagicMock(return_value=ai)
+    op._candidate_answers = lambda: "Формат работы: только удалёнка."
+    op._analyze_resume_heavy = lambda resume: "Должность: AI Engineer"
+    return op, ai
+
+
+QUESTIONNAIRE_TASKS = [
+    {
+        "id": 1,
+        "description": "<p>Готовы к офису?</p>",
+        "candidateSolutions": [
+            {"id": "11", "text": "Да"},
+            {"id": "12", "text": "Нет"},
+        ],
+    },
+    {"id": 2, "description": "Какой опыт с LLM?", "candidateSolutions": []},
+]
+
+
+def test_questionnaire_answers_use_resume_and_candidate_decisions():
+    from hh_applicant_tool.utils import vacancy_test
+
+    op, ai = _questionnaire_op(["12", "Добрый день! Три года строю RAG-системы."])
+    vacancy = {
+        "id": "7",
+        "name": "LLM Engineer",
+        "employer": {"name": "Acme"},
+        "area": {"name": "Минск"},
+    }
+
+    fields = op._test_answer_fields(
+        "7", QUESTIONNAIRE_TASKS, vacancy, {"id": "r1"}, "Иван Петров"
+    )
+
+    assert fields == {"task_1": "12", "task_2_text": "Три года строю RAG-системы."}
+    op.tool.get_cover_letter_ai.assert_called_once_with(
+        vacancy_test.TEST_ANSWER_SYSTEM_PROMPT
+    )
+    for prompt in ai.prompts:
+        assert "только удалёнка" in prompt
+        assert "Должность: AI Engineer" in prompt
+        assert "LLM Engineer" in prompt and "Иван Петров" in prompt
+
+
+def test_questionnaire_answers_are_not_asked_twice_for_same_vacancy():
+    op, ai = _questionnaire_op(["12", "Опыт три года.", "11", "Другой ответ."])
+
+    first = op._test_answer_fields("7", QUESTIONNAIRE_TASKS, {}, {"id": "r1"}, "")
+    again = op._test_answer_fields("7", QUESTIONNAIRE_TASKS, {}, {"id": "r1"}, "")
+    assert again == first and len(ai.prompts) == 2
+
+    # Другая вакансия — ответы новые
+    other = op._test_answer_fields("8", QUESTIONNAIRE_TASKS, {}, {"id": "r1"}, "")
+    assert other == {"task_1": "11", "task_2_text": "Другой ответ."}
+    assert len(ai.prompts) == 4
+
+
+def test_questionnaire_without_ai_keeps_simple_answers():
+    op = _make_operation(max_responses=0)
+    op.cover_letter_ai = None
+
+    fields = op._test_answer_fields("7", QUESTIONNAIRE_TASKS, {}, {"id": "r1"}, "")
+
+    assert fields == {"task_1": "11", "task_2_text": "Да"}
+    assert not op.tool.get_cover_letter_ai.called
+
+
+def test_questionnaire_fields_go_into_response_form(monkeypatch):
+    from hh_applicant_tool.operations import apply_vacancies
+
+    monkeypatch.setattr(apply_vacancies.time, "sleep", lambda s: None)
+    op, _ai = _questionnaire_op(["12", "Опыт три года."])
+    op._get_vacancy_tests = lambda url: {
+        "7": {
+            "uidPk": "u",
+            "guid": "g",
+            "startTime": "1",
+            "required": "true",
+            "tasks": QUESTIONNAIRE_TASKS,
+        }
+    }
+    op.tool.session.post.return_value = SimpleNamespace(
+        request=SimpleNamespace(method="POST"),
+        url="https://hh.ru/applicant/vacancy_response/popup",
+        status_code=200,
+        json=lambda: {"success": "true"},
+    )
+
+    op._solve_vacancy_test(
+        "7", "r1", "letter", vacancy={"id": "7"}, resume={"id": "r1"}
+    )
+
+    data = op.tool.session.post.call_args.kwargs["data"]
+    assert data["task_1"] == "12" and data["task_2_text"] == "Опыт три года."
+    assert data["letter"] == "letter"
+
+
+def test_questionnaire_description_comes_only_from_cache():
+    """Запрос вакансии внутри блока анкеты мог бы упереться в капчу."""
+    op, ai = _questionnaire_op(["12", "Опыт три года."])
+    op._full_vacancy = MagicMock(side_effect=AssertionError("сетевой запрос"))
+    op.__dict__["_vacancy_cache"] = {
+        "7": {"description": "<p>Строим агентов на LangGraph</p>"}
+    }
+
+    op._test_answer_fields("7", QUESTIONNAIRE_TASKS, {"id": "7"}, {"id": "r1"}, "")
+
+    assert "Строим агентов на LangGraph" in ai.prompts[0]
+
+
+def test_ai_daily_limit_in_questionnaire_stops_run_without_sending():
+    from hh_applicant_tool.ai.openrouter import OpenRouterDailyLimit
+
+    op = _make_operation(max_responses=0)
+    vacancies = [{**_make_vacancy(7), "has_test": True}, _make_vacancy(8)]
+    op._solve_vacancy_test = MagicMock(side_effect=OpenRouterDailyLimit("лимит"))
+    op._get_vacancies = lambda resume_id=None: iter(vacancies)
+    resume = {"id": "r1", "title": "Dev", "alternate_url": "u"}
+    user = {"first_name": "A", "last_name": "B", "email": "a@b.c", "phone": ""}
+
+    op._apply_resume(resume=resume, user=user, seen_employers=set())
+
+    assert op.ai_limit_reached is True
+    # Вторая вакансия не тронута: без AI прогон остановлен
+    assert not op.tool.api_client.post.called
+    assert not op.tool.storage.skipped_vacancies.save.called
+
+
+def test_questionnaire_gets_vacancy_resume_and_candidate_name():
+    op = _make_operation(max_responses=0)
+    vacancy = {**_make_vacancy(7), "has_test": True}
+    op._solve_vacancy_test = MagicMock(return_value={"success": "true"})
+    op._get_vacancies = lambda resume_id=None: iter([vacancy])
+    resume = {"id": "r1", "title": "Dev", "alternate_url": "u"}
+    user = {"first_name": "Иван", "last_name": "Петров", "email": "", "phone": ""}
+
+    op._apply_resume(resume=resume, user=user, seen_employers=set())
+
+    kwargs = op._solve_vacancy_test.call_args.kwargs
+    assert kwargs["vacancy"] is vacancy and kwargs["resume"] is resume
+    assert kwargs["candidate_name"] == "Иван Петров"

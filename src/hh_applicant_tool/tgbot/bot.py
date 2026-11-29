@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import os
 import random
 import re
 import sqlite3
@@ -21,6 +22,7 @@ import requests
 from ..constants import CONFIG_FILENAME, DATABASE_FILENAME, LOG_FILENAME
 from ..utils.config import Config
 from ..utils import hhcaptcha
+from ..utils.filelock import FileLock
 from ..utils.string import rand_text, render_template
 from .runner import Task, TaskRunner
 from .state import BotState
@@ -39,6 +41,20 @@ TASK_TITLES = {
 
 AI_FILTERS = [None, "light", "heavy"]
 AI_FILTER_TITLES = {None: "выкл", "light": "быстрый", "heavy": "полный"}
+# Поисковые запросы hh. Один широкий OR-запрос упирается в лимит выдачи hh
+# (2000) и топ занят мусором: «ai» через синонимы находит «Агент по
+# недвижимости», «js» — все Vue.js-вакансии. Поэтому каждый смысловой блок
+# ищется отдельно, а NOT-условия убирают «агентов по продажам», которых hh
+# подмешивает к AI как синоним.
+AI_SEARCH_QUERIES = [
+    'name:(ai OR llm OR genai OR "gen ai" OR "искусственный интеллект" OR нейросети) NOT "агент по" NOT "sales agent" NOT "страховой агент" NOT "для обучения нейросетей" NOT "по обучению нейросетей" NOT "обучению нейросетей"',
+    'name:"machine learning" OR "ml engineer" OR "ml инженер" OR "ml-инженер" OR "ml разработчик" OR mlops OR "deep learning" OR "computer vision" OR nlp OR !ml',
+    'name:llm OR rag OR llmops OR "prompt engineer" OR "промпт-инженер" OR "large language model" OR "generative ai" OR "vibe coding" OR вайбкодер OR "вайб-кодер"',
+    'name:("ai agent" OR "ai agents" OR agentic OR "agent engineer" OR "agentic engineer" OR "ai-агент") NOT "агент по" NOT "sales agent" NOT "real estate" NOT "для обучения нейросетей"',
+    'name:"искусственный интеллект" OR нейросетевой OR "машинное обучение" OR "ии-инженер" OR "ии-разработчик" NOT "для обучения нейросетей" NOT "по обучению нейросетей"',
+    'name:python AND (llm OR rag OR genai OR "machine learning" OR !ai OR !ии OR нейросети OR agentic)',
+    'name:backend AND (llm OR rag OR genai OR "machine learning" OR !ai OR !ии)',
+]
 WORK_FORMATS = [None, "REMOTE", "HYBRID", "REMOTE,HYBRID"]
 # Регион, вакансии из которого идут первыми (area id hh)
 PRIORITY_AREAS = [None, "16", "113", "40"]
@@ -117,6 +133,7 @@ SUMMARY_MARKERS = (
     "📝",
     "🚀",
     "📧",
+    "📊",
     "Отправлено",
     "[E]",
     "[W]",
@@ -142,6 +159,8 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 APPLIED_RE = re.compile(r"Отправлено:\s*(\d+)")
 SENT_RE = re.compile(r"^📨 Отправили отклик", re.M)
 HH_LIMIT_MARKER = "Лимит откликов hh.ru исчерпан"
+# Ссылка на капчу из лога — нужна, если картинку получить не удалось
+CAPTCHA_URL_RE = re.compile(r"(https://hh\.ru/\S*captcha\S*)")
 # Блоки тестовых откликов из вывода apply-vacancies --dry-run
 DRY_RUN_RE = re.compile(r"(🧪 Тест: .*?)\n=== конец ===", re.S)
 DRY_RUN_LIMIT = 5
@@ -303,11 +322,31 @@ def build_apply_args(settings: dict[str, Any], letter_path: Path) -> list[str]:
         args.append("--dry-run")
     if settings.get("send_email"):
         args.append("--send-email")
-    search = settings.get("search") or regex_to_query(
-        settings.get("included_filter") or ""
+    search = settings.get("search")
+    # Несколько узких запросов вместо одного широкого: так выдача hh не
+    # размывается мусором и новые вакансии не вытесняются из топ-2000
+    multi_query = bool(
+        not search
+        and settings.get("included_filter")
+        and settings.get("search_in_name", True)
     )
     if search:
         args.append(f"--search={search}")
+    elif multi_query:
+        args += ["--search-order", "both"]
+        args += ["--search-field", "name"]
+        for query in AI_SEARCH_QUERIES:
+            args.append(f"--search-query={query}")
+        # Остальные ключевые слова (Python, backend, fullstack…) — общим
+        # запросом после узких: без него такие вакансии вообще не искались,
+        # хотя фильтр ключевых слов их пропускает
+        query = regex_to_query(settings.get("included_filter") or "")
+        if query:
+            args.append(f"--search={query}")
+    elif settings.get("included_filter"):
+        query = regex_to_query(settings.get("included_filter") or "")
+        if query:
+            args.append(f"--search={query}")
     if settings.get("included_filter"):
         args.append(
             f"--included-filter={normalize_keywords(settings['included_filter'])}"
@@ -332,7 +371,7 @@ def build_apply_args(settings: dict[str, Any], letter_path: Path) -> list[str]:
         args.append(f"--letter-contact={settings['letter_contact']}")
     if settings.get("work_format"):
         args += ["--work-format", *settings["work_format"].split(",")]
-    if settings.get("search_in_name"):
+    if settings.get("search_in_name") and not multi_query:
         args += ["--search-field", "name"]
     if settings.get("recommended_first"):
         args.append("--recommended-first")
@@ -443,6 +482,26 @@ class HHBot:
     def tool_config(self) -> Config:
         # Читаем заново: config.json параллельно обновляют операции
         return Config(self.config_path / CONFIG_FILENAME)
+
+    def _replace_cookies_file(self, content: bytes) -> None:
+        """Подменяет cookies.txt целиком, не показывая операциям полфайла.
+
+        Прямая запись усекала файл на глазах у работающих операций: та, что
+        в этот момент сохраняла свои куки, читала обрывок и теряла сессию.
+        """
+        path = self.config_path / "cookies.txt"
+        tmp_path = path.with_name(path.name + ".upload.tmp")
+        with FileLock(f"{path}.lock"):
+            try:
+                # В куках сессия сайта: файл читает только владелец
+                fd = os.open(
+                    tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600
+                )
+                with os.fdopen(fd, "wb") as fp:
+                    fp.write(content)
+                os.replace(tmp_path, path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
     def notify(self, text: str, *, silent: bool = False, markup=None) -> None:
         owner = self.state.owner_id
@@ -731,6 +790,14 @@ class HHBot:
 
     def screen_settings(self) -> tuple[str, dict]:
         s = self.state.get("apply")
+        if s["search"]:
+            search_display = s["search"]
+        elif s.get("included_filter") and s.get("search_in_name"):
+            search_display = (
+                f"{len(AI_SEARCH_QUERIES)} узких запросов + общий по ключевым словам"
+            )
+        else:
+            search_display = regex_to_query(s.get("included_filter") or "") or "—"
         letter = (
             self.letter_path.read_text(encoding="utf-8")[:200]
             if self.letter_path.exists()
@@ -745,7 +812,7 @@ class HHBot:
             f"⭐ Сначала рекомендации hh: {on_off(s.get('recommended_first'))}",
             f"🗺 Сначала регион: {PRIORITY_AREA_TITLES.get(s.get('priority_area'), s.get('priority_area'))}",
             f"🌐 Другие страны: {OTHER_AREAS_TITLES.get(s.get('other_areas') or 'all')}",
-            f"   запрос в hh: <code>{esc(s['search'] or regex_to_query(s.get('included_filter') or '') or '—')}</code>",
+            f"   запрос в hh: <code>{esc(search_display)}</code>",
             f"🚫 Стоп-слова: {esc(s['excluded_filter']) or '—'}",
             f"⭐ Главные слова (первыми): {esc(s.get('priority_filter') or '—')}",
             f"📄 Резюме: {esc(s['resume_title'] or 'все опубликованные')}",
@@ -1359,7 +1426,7 @@ class HHBot:
                 + ". Проверьте вход: 👤 Аккаунт → whoami",
             )
         elif name.startswith("cookies") and name.endswith(".txt"):
-            (self.config_path / "cookies.txt").write_bytes(content)
+            self._replace_cookies_file(content)
             self.api.send_message(chat_id, "✅ cookies.txt загружен")
         elif name.endswith(".txt"):
             reply = self.apply_input("letter", content.decode("utf-8", "replace"))
@@ -1502,6 +1569,19 @@ class HHBot:
             head = f"❌ {task.title}: ошибка (код {code})"
 
         # Плановые задачи без ошибок не должны спамить уведомлениями
+        if (
+            task.name == "refresh_token"
+            and WEB_AUTH_EXPIRED_MARKER in log
+            and not self.web_login_active()
+        ):
+            # Веб-сессия нужна для откликов с тестами: сообщаем сразу, а не
+            # только в отчёте прогона, где это легко пропустить
+            self.notify(
+                "🔑 <b>Сессия сайта hh.ru истекла.</b>\n"
+                "Вакансии с тестами не отправляются, пока не войдёте заново. "
+                "Вход по коду занимает минуту.",
+                markup=keyboard([button("🔑 Войти по коду", "weblogin:start")]),
+            )
         if task.scheduled and code == 0 and task.name != "apply":
             return
         dry_run = task.name == "apply" and "--dry-run" in task.args
@@ -1558,8 +1638,11 @@ class HHBot:
         retry_note = ""
         streak = 0
         if task.name == "apply" and not dry_run and not task.stopped_by_user:
-            # Сколько прогонов подряд кончились капчей без ответа владельца
-            streak = int(self.state.last_run("captcha_streak")) + 1 if captcha else 0
+            # Сколько прогонов подряд кончились капчей без ответа владельца.
+            # Если капча была, но решена (картинки уже нет), серия сбрасывается:
+            # иначе автолимит 10 капч за прогон растягивал паузу до 8 часов.
+            unsolved = captcha and hhcaptcha.load_pending(self.config_path) is not None
+            streak = int(self.state.last_run("captcha_streak")) + 1 if unsolved else 0
             self.state.mark_run("captcha_streak", streak)
         if (
             task.name == "apply"
@@ -1622,6 +1705,20 @@ class HHBot:
         )
         if captcha:
             self.ask_captcha()
+            self._captcha_fallback(log)
+
+    def _captcha_fallback(self, log: str) -> None:
+        """Картинку получить не удалось — даём ссылку, чтобы решить в браузере."""
+        image = hhcaptcha.image_path(self.config_path)
+        if image.exists():
+            return
+        matches = CAPTCHA_URL_RE.findall(log)
+        url = matches[-1] if matches else "https://hh.ru/account/captcha"
+        self.notify(
+            "🔐 hh просит капчу, но картинку получить не удалось.\n"
+            f"Откройте {url} в браузере, решите её и нажмите «Продолжить».",
+            markup=keyboard([button("▶️ Продолжить", "run:apply")]),
+        )
 
     # ---------------------------------------------------------------- captcha
 
@@ -1994,7 +2091,12 @@ class HHBot:
 
         if (
             now - self.state.last_run("refresh_token") > REFRESH_TOKEN_EVERY
-            and not self.runner.running_tasks()
+            # Автоответчик живёт постоянно и токен не меняет — он не мешает
+            and not [
+                t
+                for t in self.runner.running_tasks()
+                if t.name != "autoresponder"
+            ]
             and token.get("refresh_token")
         ):
             self.start_task("refresh_token", scheduled=True)

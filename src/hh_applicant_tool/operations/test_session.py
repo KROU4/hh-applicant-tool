@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import re
 from typing import TYPE_CHECKING
 
 from ..main import BaseNamespace, BaseOperation
@@ -29,9 +28,10 @@ class Operation(BaseOperation):
         ...
 
     def run(self, tool: HHApplicantTool, args: BaseNamespace) -> None:
-        r = tool.session.get("https://hh.ru")
-
-        if m := re.search(r'^\s+login: "([^"]+)', r.text, re.MULTILINE):
-            print("Вы вошли как", m.group(1))
-        else:
+        state = tool.check_web_session()
+        if state is True:
+            print("✅ Сессия сайта hh.ru активна")
+        elif state is False:
             logger.warning("Вы не авторизованы!")
+        else:
+            logger.warning("Не удалось проверить сессию сайта hh.ru")
