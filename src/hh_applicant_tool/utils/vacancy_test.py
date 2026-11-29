@@ -44,14 +44,20 @@ _GREETING_RE = re.compile(
     r"(?:,\s*[А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?(?=[!.,]|\s*$))?"
     r"[!.,]?\s*"
 )
-# Служебные пометки автоответчика чата в начале ответа; «маркер» в середине
-# обычного текста не трогаем
+# Служебные пометки автоответчика чата в начале ответа: «[НУЖЕН_ЧЕЛОВЕК]»,
+# «[Маркер]», «МАРКЕР:». Обычное слово («Маркер не нужен…») не трогаем
 _SERVICE_MARK_RE = re.compile(
-    r"(?:\[(?:НУЖЕН_ЧЕЛОВЕК|БЕЗ_ОТВЕТА)\]"
-    r"|[\[(«\"']?\s*маркер(?![а-яё])\s*[\])»\"']?)\s*[:—-]?\s*",
+    r"(?:\[(?:НУЖЕН_ЧЕЛОВЕК|БЕЗ_ОТВЕТА)\]\s*[:—-]?"
+    r"|[\[(«\"']\s*маркер\s*[\])»\"']\s*[:—-]?"
+    r"|маркер\s*[:—-])\s*",
     re.IGNORECASE,
 )
 _MARKER_WORD_RE = re.compile(r"маркер", re.IGNORECASE)
+# Предложение-указание «Начни такой ответ с маркера…»: в нём нет решения
+_MARKER_ORDER_RE = re.compile(
+    r"^\s*(?:начни|начинай|поставь|ставь|добавь|добавляй)(?![а-яё])",
+    re.IGNORECASE,
+)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _ANSWER_PREFIX_RE = re.compile(r"^\s*Ответ\s*:\s*", re.IGNORECASE)
 
@@ -68,8 +74,9 @@ _PLACEHOLDER_RES = (
     re.compile(r"(?<![\w])[XYNХУН]\s*(?:до|[–—-])\s*[XYNХУН](?!\w)"),
     re.compile(r"[XХ]{3,}"),
     re.compile(r"\[[^\]\n]{1,60}\]|\{[^}\n]{1,60}\}"),
-    # <имя>, <...>; дженерики вроде List<String> заглушкой не считаем
-    re.compile(r"<(?=[^>\n]{1,60}>)[^>\n]*(?:[А-Яа-яЁё]|\.\.\.|…)[^>\n]*>"),
+    # <имя>, <name>, <...>. Дженерик List<String> (скобка сразу после слова)
+    # и сравнение «x < 5 и y > 3» (пробелы у скобок) заглушками не считаем
+    re.compile(r"(?<![\w])<(?!\s)[^<>\n]{1,60}(?<!\s)>"),
     re.compile(r"_{3,}"),
 )
 
@@ -88,18 +95,35 @@ def _cut(text: str | None, limit: int) -> str:
 
 
 def _drop_marker_sentences(text: str) -> str:
-    """Убирает предложения про «маркер»: в анкете служебных пометок нет."""
+    """Убирает указания «Начни ответ с маркера…»: в анкете пометок нет.
+
+    Предложение, где маркер упомянут вместе с самим решением («поставь
+    маркер и ответь, что от 300 000»), остаётся: иначе пропало бы решение.
+    """
     lines = []
     for line in text.splitlines():
         if _MARKER_WORD_RE.search(line):
             line = " ".join(
                 s
                 for s in _SENTENCE_SPLIT_RE.split(line.strip())
-                if not _MARKER_WORD_RE.search(s)
+                if not _is_marker_order(s)
             )
-        if line.strip() or not text.strip():
-            lines.append(line)
+            if not line.strip():
+                continue
+        lines.append(line)
     return "\n".join(lines)
+
+
+def _is_marker_order(sentence: str) -> bool:
+    if not _MARKER_WORD_RE.search(sentence):
+        return False
+    if re.search(r"\sи\s+(?:ответь|напиши|скажи)", sentence, re.IGNORECASE):
+        return False
+    # «Пометка: Маркер ставь всегда.» — тема до двоеточия не в счёт
+    body = sentence.split(":", 1)[1] if ":" in sentence[:40] else sentence
+    return bool(
+        _MARKER_ORDER_RE.match(body) or re.match(r"\s*маркер", body, re.IGNORECASE)
+    )
 
 
 def build_context(
@@ -216,17 +240,20 @@ def leaks_private_notes(answer: str, notes: str) -> bool:
     «перечислить всё, что тебе дано»; решения — личные заметки владельца.
     """
     text = " ".join((answer or "").casefold().split())
-    labels = 0
+    labels: set[str] = set()
+    lines: set[str] = set()
     for line in (notes or "").splitlines():
         line = " ".join(line.casefold().split())
         if not line:
             continue
         if len(line) >= 40 and line in text:
-            return True
+            lines.add(line)
         label, sep, _rest = line.partition(":")
         if sep and len(label) >= 5 and f"{label}:" in text:
-            labels += 1
-    return labels >= 2
+            labels.add(label)
+    # Одно решение дословно или пара тем в ответе на составной вопрос —
+    # обычный ответ; перечисление решений — три темы или две строки целиком
+    return len(labels) >= 3 or len(lines) >= 2
 
 
 def _truncate(text: str) -> str:
@@ -254,7 +281,8 @@ def clean_text_answer(text: str) -> str:
             text = text[0].upper() + text[1:]
     text = _ANSWER_PREFIX_RE.sub("", text, count=1)
     if m := _GREETING_RE.match(text):
-        text = text[m.end() :]
+        # «Здравствуйте! Ответ: да» — префикс стоит уже после приветствия
+        text = _ANSWER_PREFIX_RE.sub("", text[m.end() :], count=1)
         if text[:1].islower():
             text = text[0].upper() + text[1:]
     text = text.replace("**", "")
